@@ -12,10 +12,35 @@ final class NativeMetalView: UIView {
     private var lastSize: CGSize = .zero
     private var lastScale: CGFloat = 0
 
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        isOpaque = true
+        isMultipleTouchEnabled = false
+        autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        if let metalLayer = layer as? CAMetalLayer {
+            metalLayer.isOpaque = true
+            metalLayer.presentsWithTransaction = false
+            metalLayer.backgroundColor = UIColor.black.cgColor
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            setNeedsLayout()
+        }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
-        let scale = window?.screen.scale ?? traitCollection.displayScale
-        contentScaleFactor = scale
+        guard window != nil else { return }
+        let scale = window?.screen.nativeScale ?? traitCollection.displayScale
+        if contentScaleFactor != scale {
+            contentScaleFactor = scale
+        }
         if bounds.width > 1 && bounds.height > 1 && (bounds.size != lastSize || scale != lastScale) {
             lastSize = bounds.size
             lastScale = scale
@@ -25,8 +50,7 @@ final class NativeMetalView: UIView {
 }
 
 /// Cemu's device framework exports a C ABI independently of the desktop app.
-// Engine initialization and shutdown use queue. The retained render view and
-// resize/input bridge calls are accessed from the main thread.
+/// Pure thread-safe C-ABI loader (never constructs UIKit views off the main thread).
 private final class WiiUCore: @unchecked Sendable {
     typealias Initialize = @convention(c) (UnsafePointer<CChar>) -> Void
     typealias Boot = @convention(c) (UnsafePointer<CChar>) -> Int32
@@ -39,6 +63,7 @@ private final class WiiUCore: @unchecked Sendable {
     typealias Route = @convention(c) (Bool, Bool) -> Void
     typealias Available = @convention(c) () -> Bool
     typealias SetInt = @convention(c) (Int32) -> Void
+    typealias SetFloat = @convention(c) (Float) -> Void
     typealias SetBool = @convention(c) (Bool) -> Void
     typealias SetBoolInt = @convention(c) (Bool, Int32) -> Void
     typealias SetBoolBool = @convention(c) (Bool, Bool) -> Void
@@ -51,6 +76,10 @@ private final class WiiUCore: @unchecked Sendable {
     let initialize: Initialize
     let boot: Boot
     let surface: Surface
+    let registerPadSurface: Surface?
+    let releasePadSurface: Action?
+    let hasPadSurface: Available?
+    let ensurePadLayer: Action?
     let resize: Resize
     let stop: Action
     let pause: Action
@@ -69,7 +98,11 @@ private final class WiiUCore: @unchecked Sendable {
     let setFullSpeedRenders: SetBoolInt?
     let setAsyncShaderCompile: SetBool?
     let setFramebufferFetch: SetBool?
-    let setMulticoreEnabled: SetBool?
+    let setCpuCoreMode: SetInt?
+    let setUpscaleFilter: SetInt?
+    let setDownscaleFilter: SetInt?
+    let setStretchToFill: SetBool?
+    let setDisplayGamma: SetFloat?
     let setSkipHiddenScreen: SetBoolBool?
     let setVisibleOutputs: SetBoolBool?
     let setTimebaseAutoEnabled: SetBool?
@@ -80,10 +113,7 @@ private final class WiiUCore: @unchecked Sendable {
     let refreshInputDevices: Action?
     let statusText: StatusText?
     let queue = DispatchQueue(label: "GameCenter.WiiU", qos: .userInitiated)
-    // Keep the render view alive across SwiftUI transitions and until the GPU stops.
-    let view = NativeMetalView()
     private var root: URL?
-    private var surfaceRetained = false
 
     static func shared() throws -> WiiUCore {
         if let instance { return instance }
@@ -117,6 +147,10 @@ private final class WiiUCore: @unchecked Sendable {
             initialize = try symbol("cemu_bridge_initialize", as: Initialize.self)
             boot = try symbol("cemu_bridge_boot_title", as: Boot.self)
             surface = try symbol("cemu_bridge_register_render_surface", as: Surface.self)
+            registerPadSurface = optionalSymbol("cemu_bridge_register_pad_render_surface", as: Surface.self)
+            releasePadSurface = optionalSymbol("cemu_bridge_release_pad_render_surface", as: Action.self)
+            hasPadSurface = optionalSymbol("cemu_bridge_has_pad_render_surface", as: Available.self)
+            ensurePadLayer = optionalSymbol("cemu_bridge_ensure_pad_layer", as: Action.self)
             resize = try symbol("cemu_bridge_resize_render_surface", as: Resize.self)
             stop = try symbol("cemu_bridge_shutdown_title", as: Action.self)
             pause = try symbol("cemu_bridge_pause", as: Action.self)
@@ -135,7 +169,11 @@ private final class WiiUCore: @unchecked Sendable {
             setFullSpeedRenders = optionalSymbol("cemu_bridge_set_full_speed_renders", as: SetBoolInt.self)
             setAsyncShaderCompile = optionalSymbol("cemu_bridge_set_async_shader_compile", as: SetBool.self)
             setFramebufferFetch = optionalSymbol("cemu_bridge_set_framebuffer_fetch", as: SetBool.self)
-            setMulticoreEnabled = optionalSymbol("cemu_bridge_set_multicore_enabled", as: SetBool.self)
+            setCpuCoreMode = optionalSymbol("cemu_bridge_set_cpu_core_mode", as: SetInt.self)
+            setUpscaleFilter = optionalSymbol("cemu_bridge_set_upscale_filter", as: SetInt.self)
+            setDownscaleFilter = optionalSymbol("cemu_bridge_set_downscale_filter", as: SetInt.self)
+            setStretchToFill = optionalSymbol("cemu_bridge_set_stretch_to_fill", as: SetBool.self)
+            setDisplayGamma = optionalSymbol("cemu_bridge_set_display_gamma", as: SetFloat.self)
             setSkipHiddenScreen = optionalSymbol("cemu_bridge_set_skip_hidden_screen", as: SetBoolBool.self)
             setVisibleOutputs = optionalSymbol("cemu_bridge_set_visible_outputs", as: SetBoolBool.self)
             setTimebaseAutoEnabled = optionalSymbol("cemu_bridge_set_timebase_auto_enabled", as: SetBool.self)
@@ -149,8 +187,6 @@ private final class WiiUCore: @unchecked Sendable {
             dlclose(library)
             throw error
         }
-        view.backgroundColor = .black
-        view.isMultipleTouchEnabled = false
     }
 
     func prepare(root: URL) throws {
@@ -169,15 +205,18 @@ private final class WiiUCore: @unchecked Sendable {
         _ = reloadKeys?()
     }
 
-    func registerSurface(width: Int32, height: Int32, scale: Double) {
-        let pointer: UnsafeMutableRawPointer
-        if surfaceRetained {
-            pointer = Unmanaged.passUnretained(view).toOpaque()
-        } else {
-            surfaceRetained = true
-            pointer = Unmanaged.passRetained(view).toOpaque()
-        }
+    @MainActor
+    func registerSurface(_ view: NativeMetalView, width: Int32, height: Int32, scale: Double) {
+        // Deliberately passRetained (matching MuffinEMU GameManager.registerRenderSurface):
+        // MetalLayerHandle holds a bare CA::MetalLayer* that must outlive title teardown.
+        let pointer = Unmanaged.passRetained(view).toOpaque()
         surface(pointer, width, height, scale)
+    }
+
+    @MainActor
+    func registerPad(_ view: NativeMetalView, width: Int32, height: Int32, scale: Double) {
+        let pointer = Unmanaged.passRetained(view).toOpaque()
+        registerPadSurface?(pointer, width, height, scale)
     }
 
     func latestStatus() -> String? {
@@ -208,10 +247,15 @@ private final class WiiUSession: NSObject, ObservableObject {
     @Published var error: String?
     @Published var starting = true
     @Published var stopping = false
-    @Published var gamePad = false
+    /// 0 = TV 主屏, 1 = GamePad 副屏, 2 = 双屏同显 (TV + GamePad)
+    @Published var screenMode = 0
     @Published var jitActive = gc_ios_jit_available()
     @Published var currentFPS = 0
     @Published fileprivate var core: WiiUCore?
+    // Always created on @MainActor, fresh per title launch (matching MuffinEMU DisplayRouter).
+    let tvView = NativeMetalView()
+    let padView = NativeMetalView()
+    private var padSurfaceRegistered = false
     private var closing = false
     private var launched = false
     private var bootSucceeded = false
@@ -223,6 +267,8 @@ private final class WiiUSession: NSObject, ObservableObject {
     private var touchSticks: [(Float, Float)] = [(0, 0), (0, 0)]
     private var lastSentButtonsMask: UInt32 = 0
     private var lastSentSticks: [(Float, Float)] = [(0, 0), (0, 0)]
+
+    var gamePad: Bool { screenMode == 1 }
 
     func setTouchButton(_ id: Int32, pressed: Bool) {
         guard id >= 1 && id <= 31 else { return }
@@ -349,61 +395,75 @@ private final class WiiUSession: NSObject, ObservableObject {
         core: WiiUCore,
         performanceMode: Int,
         graphicsAPI: Int,
-        showingGamePad: Bool
+        screenMode: Int,
+        padSurfaceActive: Bool
     ) {
-        let jit = gc_ios_jit_available()
-        // 2 = native Metal (recommended), 1 = Vulkan (MoltenVK fallback)
+        // Match MuffinEMU defaults: recompiler ON (bridge auto-falls back to interpreter without JIT),
+        // Auto CPU core mode (never forces 3 threads on 2-P-core iPhones), Metal default backend.
         core.setGraphicsAPI?(Int32(graphicsAPI))
-        core.setRecompiler?(jit)
-        core.setMulticoreEnabled?(true)
+        core.setRecompiler?(true)
+        core.setCpuCoreMode?(0) // Auto
         core.setFramebufferFetch?(true)
         core.setLowPowerMode?(false)
-        // Skip rendering the hidden display (saves substantial GPU & memory bandwidth).
-        core.setSkipHiddenScreen?(showingGamePad, !showingGamePad)
-        core.setVisibleOutputs?(!showingGamePad, showingGamePad)
+        core.setDisplayGamma?(0.0) // sRGB
+        core.setStretchToFill?(false)
+        core.setVSyncEnabled?(true)
+        // Never skip hidden screen outputs: GamePad-primary games (e.g. Tipping Stars / Splatoon)
+        // and TV/GamePad toggles need both scanbuffers rendered cleanly.
+        core.setSkipHiddenScreen?(false, false)
+        // Bit 0 (tv) controls the main tvView surface; MUST remain true!
+        // outputSources bit 0 switches whether tvView displays TV (false) or GamePad (true).
+        core.route(screenMode == 1, false)
+        core.setVisibleOutputs?(true, padSurfaceActive)
 
         switch performanceMode {
-        case 0: // 极致流畅 (Manic EMU style smooth preset)
+        case 0: // 极致流畅 (MuffinEMU smooth preset)
             core.setFavourAccuracy?(false)
             core.setFavourPerformance?(true)
             core.setAsyncShaderCompile?(true)
             core.setFullSpeedRenders?(true, 1) // skip shader-compile hitches
+            core.setUpscaleFilter?(0)
+            core.setDownscaleFilter?(0)
             core.setTimebaseAutoEnabled?(true)
-            core.setVSyncEnabled?(jit)
         case 1: // 均衡
             core.setFavourAccuracy?(false)
             core.setFavourPerformance?(true)
             core.setAsyncShaderCompile?(true)
             core.setFullSpeedRenders?(true, 0)
+            core.setUpscaleFilter?(0)
+            core.setDownscaleFilter?(0)
             core.setTimebaseAutoEnabled?(true)
-            core.setVSyncEnabled?(true)
         default: // 2: 高画质
             core.setFavourPerformance?(false)
             core.setFavourAccuracy?(true)
             core.setAsyncShaderCompile?(false)
             core.setFullSpeedRenders?(false, 0)
+            core.setUpscaleFilter?(1)
+            core.setDownscaleFilter?(0)
             core.setTimebaseAutoEnabled?(false)
-            core.setVSyncEnabled?(true)
         }
     }
 
     func updatePerformanceTuning(performanceMode: Int, graphicsAPI: Int) {
         guard let core, !closing else { return }
-        let pad = gamePad
+        let mode = screenMode
+        let padActive = padSurfaceRegistered
         core.queue.async {
             Self.applyPerformanceTuning(
                 core: core,
                 performanceMode: performanceMode,
                 graphicsAPI: graphicsAPI,
-                showingGamePad: pad
+                screenMode: mode,
+                padSurfaceActive: padActive
             )
         }
     }
 
-    func start(rom: PhoneLibrary.ROM, library: PhoneLibrary, performanceMode: Int, graphicsAPI: Int) {
+    func start(rom: PhoneLibrary.ROM, library: PhoneLibrary, performanceMode: Int, graphicsAPI: Int, initialScreenMode: Int) {
         guard !launched, !closing else { return }
         error = nil
         starting = true
+        screenMode = initialScreenMode
         jitActive = gc_ios_jit_available()
         // Release S2Arm's unused 60+ GiB constructor VA window before Cemu's MMU
         // reserves 4 GiB via vm_allocate (otherwise Cemu MMU.cpp exits immediately).
@@ -441,12 +501,29 @@ private final class WiiUSession: NSObject, ObservableObject {
                 try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
                 try AVAudioSession.sharedInstance().setActive(true)
 
-                let surface = core.view
+                let tvSurface = self.tvView
+                let padSurface = self.padView
+
+                padSurface.resized = { [weak self] in
+                    guard let self, !self.closing, let core = self.core else { return }
+                    guard self.screenMode == 2, padSurface.window != nil else { return }
+                    let scale = max(1.0, Double(padSurface.contentScaleFactor))
+                    let w = Int32(max(1, padSurface.bounds.width))
+                    let h = Int32(max(1, padSurface.bounds.height))
+                    guard w > 1, h > 1 else { return }
+                    if self.padSurfaceRegistered {
+                        core.resize(w, h, scale, false)
+                    } else if self.launched {
+                        self.registerPadSurfaceIfNeeded()
+                    }
+                }
+
                 let handleSurfaceLayout: () -> Void = { [weak self] in
                     guard let self, !self.closing else { return }
-                    let scale = max(1.0, Double(surface.contentScaleFactor))
-                    let width = Int32(max(1, surface.bounds.width))
-                    let height = Int32(max(1, surface.bounds.height))
+                    guard tvSurface.window != nil else { return }
+                    let scale = max(1.0, Double(tvSurface.contentScaleFactor))
+                    let width = Int32(max(1, tvSurface.bounds.width))
+                    let height = Int32(max(1, tvSurface.bounds.height))
                     guard width > 1, height > 1 else { return }
 
                     if self.launched {
@@ -454,8 +531,12 @@ private final class WiiUSession: NSObject, ObservableObject {
                         return
                     }
                     self.launched = true
-                    core.registerSurface(width: width, height: height, scale: scale)
-                    let initialPad = self.gamePad
+                    core.registerSurface(tvSurface, width: width, height: height, scale: scale)
+                    if self.screenMode == 2 {
+                        self.registerPadSurfaceIfNeeded()
+                    }
+                    let mode = self.screenMode
+                    let padActive = self.padSurfaceRegistered
                     core.queue.async { [weak self] in
                         var failure: String?
                         var detectedJIT = gc_ios_jit_available()
@@ -465,10 +546,11 @@ private final class WiiUSession: NSObject, ObservableObject {
                                 core: core,
                                 performanceMode: performanceMode,
                                 graphicsAPI: graphicsAPI,
-                                showingGamePad: initialPad
+                                screenMode: mode,
+                                padSurfaceActive: padActive
                             )
                             let status = bootPath.withCString(core.boot)
-                            if let mode = core.cpuMode?(), mode == 2 {
+                            if let cpu = core.cpuMode?(), cpu == 2 {
                                 detectedJIT = true
                             }
                             if status != 0 {
@@ -492,6 +574,14 @@ private final class WiiUSession: NSObject, ObservableObject {
                             self.jitActive = detectedJIT
                             if failure == nil {
                                 self.bootSucceeded = true
+                                // Sync live drawable geometry & output routing immediately after CemuRun creates the renderer.
+                                let w = Int32(max(1, self.tvView.bounds.width))
+                                let h = Int32(max(1, self.tvView.bounds.height))
+                                let s = max(1.0, Double(self.tvView.contentScaleFactor))
+                                if w > 1 && h > 1 {
+                                    core.resize(w, h, s, true)
+                                }
+                                self.applyScreenMode(self.screenMode)
                                 self.startGamepadPolling()
                                 self.startFPSPolling()
                             } else {
@@ -501,11 +591,11 @@ private final class WiiUSession: NSObject, ObservableObject {
                     }
                 }
 
-                surface.resized = handleSurfaceLayout
-                if surface.bounds.width > 1 && surface.bounds.height > 1 {
+                tvSurface.resized = handleSurfaceLayout
+                if tvSurface.window != nil && tvSurface.bounds.width > 1 && tvSurface.bounds.height > 1 {
                     handleSurfaceLayout()
                 } else {
-                    surface.setNeedsLayout()
+                    tvSurface.setNeedsLayout()
                 }
             } catch {
                 self?.error = error.localizedDescription
@@ -555,9 +645,15 @@ private final class WiiUSession: NSObject, ObservableObject {
         fpsTimer?.invalidate()
         fpsTimer = nil
         stopGamepadPolling()
+        tvView.resized = nil
+        padView.resized = nil
         guard let core else { completion(); return }
-        core.view.resized = nil
         core.releaseButtons()
+        if padSurfaceRegistered || core.hasPadSurface?() == true {
+            core.releasePadSurface?()
+            padSurfaceRegistered = false
+        }
+        core.route(false, false)
         let shouldStop = bootSucceeded || launched
         core.queue.async {
             if shouldStop { core.stop() }
@@ -568,19 +664,57 @@ private final class WiiUSession: NSObject, ObservableObject {
         }
     }
 
-    func displayGamePad(_ enabled: Bool) {
-        guard let core else { return }
-        core.route(enabled, false)
-        core.setSkipHiddenScreen?(enabled, !enabled)
-        core.setVisibleOutputs?(!enabled, enabled)
-        gamePad = enabled
+    private func registerPadSurfaceIfNeeded() {
+        guard let core, !padSurfaceRegistered, !closing else { return }
+        guard padView.window != nil, padView.bounds.width > 1, padView.bounds.height > 1 else {
+            padView.setNeedsLayout()
+            return
+        }
+        let scale = max(1.0, Double(padView.contentScaleFactor))
+        let w = Int32(max(1, padView.bounds.width))
+        let h = Int32(max(1, padView.bounds.height))
+        core.registerPad(padView, width: w, height: h, scale: scale)
+        padSurfaceRegistered = true
+        core.ensurePadLayer?()
+    }
+
+    func applyScreenMode(_ mode: Int) {
+        screenMode = mode
+        guard let core, !closing else { return }
+        core.setSkipHiddenScreen?(false, false)
+        switch mode {
+        case 1: // Single screen: GamePad on main tvView
+            core.route(true, false)
+            core.setVisibleOutputs?(true, false)
+        case 2: // Dual screen: TV on tvView + GamePad on padView
+            core.route(false, false)
+            registerPadSurfaceIfNeeded()
+            let hasPad = padSurfaceRegistered || core.hasPadSurface?() == true
+            core.setVisibleOutputs?(true, hasPad)
+            if hasPad { core.ensurePadLayer?() }
+        default: // 0: Single screen: TV on main tvView
+            core.route(false, false)
+            core.setVisibleOutputs?(true, false)
+        }
+    }
+
+    func cycleScreenMode() {
+        applyScreenMode((screenMode + 1) % 3)
+    }
+
+    var screenModeLabel: String {
+        switch screenMode {
+        case 1: return "副屏"
+        case 2: return "双屏"
+        default: return "TV"
+        }
     }
 }
 
 private struct WiiUSurface: UIViewRepresentable {
-    let core: WiiUCore
-    func makeUIView(context: Context) -> UIView { core.view }
-    func updateUIView(_ view: UIView, context: Context) {}
+    let view: NativeMetalView
+    func makeUIView(context: Context) -> NativeMetalView { view }
+    func updateUIView(_ uiView: NativeMetalView, context: Context) {}
 }
 
 struct WiiUPlayer: View {
@@ -595,6 +729,7 @@ struct WiiUPlayer: View {
     @AppStorage(TouchPadHaptics.defaultsKey) private var hapticsEnabled = true
     @AppStorage("phone.player.wiiu.performanceMode") private var performanceMode = 0
     @AppStorage("phone.player.wiiu.graphicsAPI") private var graphicsAPI = 2
+    @AppStorage("phone.player.wiiu.screenMode") private var savedScreenMode = 0
     let rom: PhoneLibrary.ROM
     let library: PhoneLibrary
 
@@ -636,18 +771,19 @@ struct WiiUPlayer: View {
                     // rotations so UIKit never detaches the CAMetalLayer while Cemu renders.
                     VStack(spacing: 0) {
                         if !wide {
-                            HStack {
+                            HStack(spacing: 8) {
                                 Spacer()
                                 PlayerFloatingPill(title: rom.title, hasController: hasController) {
                                     openPauseMenu()
                                 }
+                                screenToggleButton
                                 Spacer()
                             }
                             .padding(.top, max(safeInsets.top, 8) + 4)
                             .padding(.bottom, 8)
                         }
 
-                        wiiUSurfaceView(rounded: !wide)
+                        wiiUSurfaceView(wide: wide, rounded: !wide)
                             .frame(maxWidth: .infinity, maxHeight: wide ? .infinity : nil)
                             .padding(.horizontal, wide ? 0 : 10)
                             .padding(.bottom, wide ? 0 : 10)
@@ -732,8 +868,11 @@ struct WiiUPlayer: View {
                     }
                     .overlay(alignment: .top) {
                         if wide {
-                            PlayerFloatingPill(title: rom.title, hasController: hasController) {
-                                openPauseMenu()
+                            HStack(spacing: 8) {
+                                PlayerFloatingPill(title: rom.title, hasController: hasController) {
+                                    openPauseMenu()
+                                }
+                                screenToggleButton
                             }
                             .padding(.top, max(safeInsets.top, 10))
                         }
@@ -768,9 +907,23 @@ struct WiiUPlayer: View {
                         }
                     ) {
                         Divider().overlay(Color.white.opacity(0.08))
-                        Toggle("显示 GamePad 副屏（自动跳过隐藏屏）", isOn: Binding(get: { session.gamePad }, set: session.displayGamePad))
-                            .font(.system(size: 13, weight: .medium))
-                            .tint(.white)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("屏幕显示（TV / GamePad 副屏 / 双屏同显）")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.68))
+                            Picker("屏幕显示", selection: Binding(
+                                get: { session.screenMode },
+                                set: { mode in
+                                    savedScreenMode = mode
+                                    session.applyScreenMode(mode)
+                                }
+                            )) {
+                                Text("TV 主屏").tag(0)
+                                Text("GamePad 副屏").tag(1)
+                                Text("双屏同显").tag(2)
+                            }
+                            .pickerStyle(.segmented)
+                        }
                         VStack(alignment: .leading, spacing: 6) {
                             Text("性能模式（推荐极致流畅）")
                                 .font(.system(size: 12))
@@ -819,7 +972,13 @@ struct WiiUPlayer: View {
         .persistentSystemOverlays(.hidden)
         .task {
             syncControllerState()
-            session.start(rom: rom, library: library, performanceMode: performanceMode, graphicsAPI: graphicsAPI)
+            session.start(
+                rom: rom,
+                library: library,
+                performanceMode: performanceMode,
+                graphicsAPI: graphicsAPI,
+                initialScreenMode: savedScreenMode
+            )
         }
         .onChange(of: performanceMode) { _, mode in
             session.updatePerformanceTuning(performanceMode: mode, graphicsAPI: graphicsAPI)
@@ -860,22 +1019,69 @@ struct WiiUPlayer: View {
         }
     }
 
+    private var screenToggleButton: some View {
+        Button {
+            session.cycleScreenMode()
+            savedScreenMode = session.screenMode
+        } label: {
+            Label(session.screenModeLabel, systemImage: session.screenMode == 2 ? "rectangle.split.2x1" : (session.screenMode == 1 ? "ipad.landscape" : "tv"))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.92))
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.75))
+        }
+        .buttonStyle(PhoneTactileButtonStyle())
+    }
+
     @ViewBuilder
-    private func wiiUSurfaceView(rounded: Bool) -> some View {
-        if let core = session.core {
-            WiiUSurface(core: core)
-                .aspectRatio(16 / 9, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: rounded ? 12 : 0, style: .continuous))
-                .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                    let size = core.view.bounds.size
-                    guard session.gamePad, size.width > 0, size.height > 0 else { return }
-                    let scale = max(1.0, Double(core.view.contentScaleFactor))
-                    let x = min(size.width, max(0, value.location.x)) * scale
-                    let y = min(size.height, max(0, value.location.y)) * scale
-                    core.touch(x, y, true)
-                }.onEnded { _ in core.touch(0, 0, false) })
+    private func wiiUSurfaceView(wide: Bool, rounded: Bool) -> some View {
+        let tvSurface = WiiUSurface(view: session.tvView)
+            .aspectRatio(16 / 9, contentMode: .fit)
+            .clipShape(RoundedRectangle(cornerRadius: rounded ? 12 : 0, style: .continuous))
+            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                guard session.screenMode == 1, let core = session.core else { return }
+                let size = session.tvView.bounds.size
+                guard size.width > 0, size.height > 0 else { return }
+                let scale = max(1.0, Double(session.tvView.contentScaleFactor))
+                let x = min(size.width, max(0, value.location.x)) * scale
+                let y = min(size.height, max(0, value.location.y)) * scale
+                core.touch(x, y, true)
+            }.onEnded { _ in
+                if session.screenMode == 1 { session.core?.touch(0, 0, false) }
+            })
+
+        let padSurface = WiiUSurface(view: session.padView)
+            .aspectRatio(16 / 9, contentMode: .fit)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.white.opacity(0.18), lineWidth: 0.75))
+            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                guard let core = session.core else { return }
+                let size = session.padView.bounds.size
+                guard size.width > 0, size.height > 0 else { return }
+                let scale = max(1.0, Double(session.padView.contentScaleFactor))
+                let x = min(size.width, max(0, value.location.x)) * scale
+                let y = min(size.height, max(0, value.location.y)) * scale
+                core.touch(x, y, true)
+            }.onEnded { _ in
+                session.core?.touch(0, 0, false)
+            })
+
+        if session.screenMode == 2 {
+            if wide {
+                HStack(spacing: 6) {
+                    tvSurface
+                    padSurface
+                }
+            } else {
+                VStack(spacing: 6) {
+                    tvSurface
+                    padSurface
+                }
+            }
         } else {
-            Color.black.aspectRatio(16 / 9, contentMode: .fit)
+            tvSurface
         }
     }
 

@@ -24,6 +24,11 @@ engines = {
         "fa3d1a272298b02de44eeec182ea5c2bb1f9800b65b3239a4f2ee1ea4f0d99a7",
         [("Citra", "Citra"), ("MoltenVK", "MoltenVK")],
         {}, set(), "", "LICENSE"),
+    "manic-azahar": (
+        "ManicEMU-v2.0.2", "Manic-EMU/ManicEMU", "v2.0.2", "ManicEMU.v2.0.2.SideloadJIT.ipa",
+        "fa3d1a272298b02de44eeec182ea5c2bb1f9800b65b3239a4f2ee1ea4f0d99a7",
+        [("azahar.libretro", "azahar_libretro"), ("MoltenVK", "MoltenVK")],
+        {}, set(), "", "LICENSE"),
     "manic-ppsspp": (
         "ManicEMU-v2.0.2", "Manic-EMU/ManicEMU", "v2.0.2", "ManicEMU.v2.0.2.SideloadJIT.ipa",
         "fa3d1a272298b02de44eeec182ea5c2bb1f9800b65b3239a4f2ee1ea4f0d99a7",

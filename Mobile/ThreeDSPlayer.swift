@@ -50,10 +50,15 @@ final class ThreeDSMetalUIView: MTKView {
     init() {
         super.init(frame: .zero, device: MTLCreateSystemDefaultDevice())
         backgroundColor = .black
+        isOpaque = true
         isPaused = true
         enableSetNeedsDisplay = false
         isMultipleTouchEnabled = false
         colorPixelFormat = .bgra8Unorm
+        if let metalLayer = layer as? CAMetalLayer {
+            metalLayer.isOpaque = true
+            metalLayer.presentsWithTransaction = false
+        }
     }
 
     required init(coder: NSCoder) { fatalError() }
@@ -135,8 +140,8 @@ private final class ThreeDSSession: NSObject, ObservableObject {
     private var touchCStick: (Float, Float) = (0, 0)
     private var lastCirclePad: (Float, Float) = (0, 0)
     private var lastCStick: (Float, Float) = (0, 0)
-    private var topRectPixels: CGRect = .zero
-    private var bottomRectPixels: CGRect = .zero
+    private var topRectPoints: CGRect = .zero
+    private var bottomRectPoints: CGRect = .zero
 
     static var isAvailable: Bool {
         GCThreeDSBridge.isFrameworkAvailable()
@@ -169,30 +174,32 @@ private final class ThreeDSSession: NSObject, ObservableObject {
         }
     }
 
-    func applySettings(performanceMode: Int, resolutionFactor: Int) {
+    func applySettings(performanceMode: Int, resolutionFactor: Int, pushToCore: Bool = true) {
         let jit = gc_ios_jit_available()
         jitAvailable = jit
         let clock: Int
         if jit {
             clock = performanceMode == 0 ? 50 : (performanceMode == 1 ? 60 : 75)
         } else {
-            // Exact Manic EMU JIT-less clock targets for smooth frame pacing without JIT.
+            // Exact Manic EMU JIT-less clock targets (Performance / Compatibility / Quality).
             clock = performanceMode == 0 ? 15 : (performanceMode == 1 ? 20 : 25)
         }
         let defaults = UserDefaults.standard
-        // Citra converts this optional service URL to std::string even for offline games.
-        defaults.register(defaults: ["ManicEMU.webAPIURL": ""])
+        let useCustomLayout = topRectPoints.width > 1 && bottomRectPoints.width > 1
         let settings: [String: Any] = [
             "ManicEMU.cpuJIT": jit,
             "ManicEMU.cpuClockPercentage": clock,
-            "ManicEMU.new3DS": performanceMode == 2,
+            "ManicEMU.new3DS": performanceMode != 0,
             "ManicEMU.lleApplets": false,
             "ManicEMU.regionValue": -1,
             "ManicEMU.layoutOption": 0,
-            "ManicEMU.customLayout": false,
+            "ManicEMU.customLayout": useCustomLayout,
             "ManicEMU.spirvShaderGeneration": true,
+            // Match Manic EMU presets: keep async shader compilation off to avoid MoltenVK
+            // missing-mesh glitches; smoothness comes from useAsyncPresentation + disk shader cache.
             "ManicEMU.useAsyncShaderCompilation": false,
-            "ManicEMU.useAsyncPresentation": false,
+            // Critical Manic EMU optimization: always present asynchronously so CPU emulation never stalls on swapchain present.
+            "ManicEMU.useAsyncPresentation": true,
             "ManicEMU.useHardwareShaders": true,
             "ManicEMU.useDiskShaderCache": true,
             "ManicEMU.useShadersAccurateMul": false,
@@ -205,6 +212,7 @@ private final class ThreeDSSession: NSObject, ObservableObject {
             "ManicEMU.factor3D": 0,
             "ManicEMU.monoRender": 0,
             "ManicEMU.disableRightEyeRender": true,
+            "ManicEMU.redEyeRender": false,
             "ManicEMU.preloadTextures": false,
             "ManicEMU.audioMuted": false,
             "ManicEMU.audioEmulation": 0, // HLE
@@ -212,25 +220,30 @@ private final class ThreeDSSession: NSObject, ObservableObject {
             "ManicEMU.realtimeAudio": true,
             "ManicEMU.outputType": 3, // OpenAL
             "ManicEMU.inputType": 4,
-            "ManicEMU.logLevel": 6
+            "ManicEMU.logLevel": 6,
+            "ManicEMU.webAPIURL": ""
         ]
         for (key, value) in settings {
             defaults.set(value, forKey: key)
         }
         writeCustomLayout(defaults: defaults)
         defaults.synchronize()
-        if booted, let core = citraCore, core.running() {
+        // Always push settings into CitraCore (including before boot, matching Manic EMU's ThreeDSEmulatorBridge.updateConfig).
+        if pushToCore, let core = citraCore {
             core.updateSettings(withAdvancedMode: false)
         }
     }
 
-    private func computeDualScreenLayout(size: CGSize, scale: CGFloat) {
-        let w = size.width * scale
-        let h = size.height * scale
+    private func computeDualScreenLayout(size: CGSize) {
+        // Citra.framework stores EmulationWindow_Vulkan window_width/height directly from
+        // allocateMetalLayer:withSize: (UIKit points), and CustomFrameLayout + touchBeganAtPoint
+        // both operate in that exact same point coordinate space (matching Manic EMU).
+        let w = size.width
+        let h = size.height
         guard w > 1, h > 1 else { return }
         let isLandscape = w > h
         if isLandscape {
-            // 3DS Landscape: large 5:3 top screen on left (72% width), 4:3 bottom touch screen on right.
+            // 3DS Landscape: large 5:3 top screen on left, 4:3 bottom touch screen on right.
             let gap = round(min(w, h) * 0.015)
             let topMaxW = (w - gap) * 0.68
             let topH = min(h, topMaxW * (240.0 / 400.0))
@@ -240,8 +253,8 @@ private final class ThreeDSSession: NSObject, ObservableObject {
             let botH = botW * (240.0 / 320.0)
             let totalW = topW + gap + botW
             let originX = (w - totalW) * 0.5
-            topRectPixels = CGRect(x: originX, y: (h - topH) * 0.5, width: topW, height: topH)
-            bottomRectPixels = CGRect(x: originX + topW + gap, y: (h - botH) * 0.5, width: botW, height: botH)
+            topRectPoints = CGRect(x: originX, y: (h - topH) * 0.5, width: topW, height: topH)
+            bottomRectPoints = CGRect(x: originX + topW + gap, y: (h - botH) * 0.5, width: botW, height: botH)
         } else {
             // 3DS Portrait: 5:3 top screen stacked cleanly above 4:3 bottom touch screen.
             let gap = round(h * 0.012)
@@ -252,21 +265,21 @@ private final class ThreeDSSession: NSObject, ObservableObject {
             let botH = botW * (240.0 / 320.0)
             let totalH = topH + gap + botH
             let originY = (h - totalH) * 0.5
-            topRectPixels = CGRect(x: (w - topW) * 0.5, y: originY, width: topW, height: topH)
-            bottomRectPixels = CGRect(x: (w - botW) * 0.5, y: originY + topH + gap, width: botW, height: botH)
+            topRectPoints = CGRect(x: (w - topW) * 0.5, y: originY, width: topW, height: topH)
+            bottomRectPoints = CGRect(x: (w - botW) * 0.5, y: originY + topH + gap, width: botW, height: botH)
         }
     }
 
     private func writeCustomLayout(defaults: UserDefaults = .standard) {
-        guard topRectPixels.width > 1, bottomRectPixels.width > 1 else { return }
-        defaults.set(Double(topRectPixels.minX), forKey: "ManicEMU.customTopLeft")
-        defaults.set(Double(topRectPixels.minY), forKey: "ManicEMU.customTopTop")
-        defaults.set(Double(topRectPixels.maxX), forKey: "ManicEMU.customTopRight")
-        defaults.set(Double(topRectPixels.maxY), forKey: "ManicEMU.customTopBottom")
-        defaults.set(Double(bottomRectPixels.minX), forKey: "ManicEMU.customBottomLeft")
-        defaults.set(Double(bottomRectPixels.minY), forKey: "ManicEMU.customBottomTop")
-        defaults.set(Double(bottomRectPixels.maxX), forKey: "ManicEMU.customBottomRight")
-        defaults.set(Double(bottomRectPixels.maxY), forKey: "ManicEMU.customBottomBottom")
+        guard topRectPoints.width > 1, bottomRectPoints.width > 1 else { return }
+        defaults.set(Double(topRectPoints.minX), forKey: "ManicEMU.customTopLeft")
+        defaults.set(Double(topRectPoints.minY), forKey: "ManicEMU.customTopTop")
+        defaults.set(Double(topRectPoints.maxX), forKey: "ManicEMU.customTopRight")
+        defaults.set(Double(topRectPoints.maxY), forKey: "ManicEMU.customTopBottom")
+        defaults.set(Double(bottomRectPoints.minX), forKey: "ManicEMU.customBottomLeft")
+        defaults.set(Double(bottomRectPoints.minY), forKey: "ManicEMU.customBottomTop")
+        defaults.set(Double(bottomRectPoints.maxX), forKey: "ManicEMU.customBottomRight")
+        defaults.set(Double(bottomRectPoints.maxY), forKey: "ManicEMU.customBottomBottom")
     }
 
     private func currentOrientation() -> UIInterfaceOrientation {
@@ -309,16 +322,18 @@ private final class ThreeDSSession: NSObject, ObservableObject {
             let romURL = rom.url
             let handleLayout: (CGSize, CGFloat) -> Void = { [weak self] size, scale in
                 guard let self, !self.closing, let core = self.citraCore else { return }
-                self.computeDualScreenLayout(size: size, scale: scale)
+                self.computeDualScreenLayout(size: size)
                 self.writeCustomLayout()
                 let orientation = self.currentOrientation()
                 core.setMotionRotation(self.motionRotation(for: orientation))
 
                 if !self.booted {
-                    self.applySettings(performanceMode: performanceMode, resolutionFactor: resolutionFactor)
+                    self.applySettings(performanceMode: performanceMode, resolutionFactor: resolutionFactor, pushToCore: true)
                     self.booted = true
                     core.allocateVulkanLibrary()
                     if let metalLayer = self.metalView.layer as? CAMetalLayer {
+                        metalLayer.contentsScale = scale
+                        metalLayer.drawableSize = CGSize(width: size.width * scale, height: size.height * scale)
                         core.allocateMetalLayer(metalLayer, size: size, isSecondary: false)
                     }
                     let jit = self.jitAvailable
@@ -326,19 +341,31 @@ private final class ThreeDSSession: NSObject, ObservableObject {
                         Thread.setThreadPriority(1.0)
                         core.insertCartridgeAndBoot(with: romURL, advancedMode: false, jitSupport: jit)
                     }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                    // Wait until Citra reports running (or up to 3.25s, matching Manic EMU), then apply
+                    // orientation/layout sync so the dual-screen surface settles cleanly without tearing.
+                    Task { @MainActor [weak self] in
+                        for _ in 0..<20 {
+                            guard let self, !self.closing else { return }
+                            if core.running() { break }
+                            try? await Task.sleep(for: .milliseconds(150))
+                        }
                         guard let self, !self.closing else { return }
                         self.starting = false
                         self.startGamepadPolling()
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
-                        guard let self, !self.closing else { return }
+                        self.writeCustomLayout()
+                        core.updateSettings(withAdvancedMode: false)
+                        core.orientationChange(self.currentOrientation(), metalView: self.metalView)
+                        try? await Task.sleep(for: .milliseconds(800))
+                        guard !self.closing, core.running() else { return }
                         core.orientationChange(self.currentOrientation(), metalView: self.metalView)
                     }
                 } else {
                     self.layoutTimer?.cancel()
                     let work = DispatchWorkItem { [weak self] in
                         guard let self, !self.closing, core.running() else { return }
+                        self.writeCustomLayout()
+                        UserDefaults.standard.set(self.topRectPoints.width > 1 && self.bottomRectPoints.width > 1, forKey: "ManicEMU.customLayout")
+                        UserDefaults.standard.synchronize()
                         core.updateSettings(withAdvancedMode: false)
                         core.orientationChange(self.currentOrientation(), metalView: self.metalView)
                     }

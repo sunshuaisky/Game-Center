@@ -27,6 +27,7 @@ bool gc_ios_jit_available(void) {
 
 static char g_moltenvk_path[1024];
 static int g_performance_profile = 0; /* 0 = Performance (default), 1 = Balanced, 2 = Quality */
+static char g_3ds_layout[64] = "default";
 
 void gc_retro_set_moltenvk_path(const char *path) {
     if (!path) {
@@ -40,6 +41,14 @@ void gc_retro_set_performance_profile(int profile) {
     if (profile < 0) profile = 0;
     if (profile > 2) profile = 2;
     g_performance_profile = profile;
+}
+
+void gc_retro_set_3ds_layout(const char *layout) {
+    if (!layout || !layout[0]) {
+        snprintf(g_3ds_layout, sizeof(g_3ds_layout), "default");
+        return;
+    }
+    snprintf(g_3ds_layout, sizeof(g_3ds_layout), "%s", layout);
 }
 
 /* Libretro HW render structures */
@@ -179,6 +188,12 @@ void gc_retro_apply_performance_profile(GCRetro *s, int profile) {
     s->options_dirty = true;
 }
 
+void gc_retro_apply_3ds_layout(GCRetro *s, const char *layout) {
+    gc_retro_set_3ds_layout(layout);
+    if (!s) return;
+    s->options_dirty = true;
+}
+
 bool gc_retro_is_hw_rendered(GCRetro *s) {
     return s ? (s->vk != NULL) : false;
 }
@@ -235,25 +250,34 @@ static const char *resolve_tuned_option(const GCRetro *s, const char *key) {
     if (!strcmp(key, "pcsx2_skip_duplicate_frames")) return "enabled";
     if (!strcmp(key, "pcsx2_audio_buffer_ms")) return "150";
 
-    /* ---- 3DS (Azahar libretro fallback — Manic EMU tuned) ---- */
+    /* ---- 3DS (Azahar libretro — Vulkan/MoltenVK + ARM FastInterp JIT-less tuning) ---- */
     if (!strcmp(key, "citra_use_cpu_jit")) return jit ? "enabled" : "disabled";
     if (!strcmp(key, "citra_use_fastinterp")) return "enabled";
-    if (!strcmp(key, "citra_is_new_3ds")) return p == 2 ? "New 3DS" : "Old 3DS";
+    if (!strcmp(key, "citra_is_new_3ds")) return p == 0 ? "Old 3DS" : "New 3DS";
     if (!strcmp(key, "citra_cpu_clock_percentage")) {
-        if (jit) return p == 0 ? "50" : (p == 1 ? "60" : "75");
-        return p == 0 ? "15" : (p == 1 ? "20" : "25");
+        if (jit) return "100";
+        return p == 0 ? "25" : (p == 1 ? "50" : "75");
     }
     if (!strcmp(key, "citra_audio_emulation")) return "hle";
     if (!strcmp(key, "citra_use_shader_jit")) return jit ? "enabled" : "disabled";
     if (!strcmp(key, "citra_use_hw_shader")) return has_vk ? "enabled" : "disabled";
     if (!strcmp(key, "citra_shaders_accurate_mul")) return "disabled";
     if (!strcmp(key, "citra_use_disk_shader_cache")) return has_vk ? "enabled" : "disabled";
+    if (!strcmp(key, "citra_simulate_3ds_gpu_timings")) return "disabled";
     if (!strcmp(key, "citra_graphics_api")) return has_vk ? "Vulkan" : "Software";
     if (!strcmp(key, "citra_resolution_factor")) return (has_vk && p == 2) ? "2" : "1";
     if (!strcmp(key, "citra_texture_filter")) return "none";
-    if (!strcmp(key, "citra_texture_sampling")) return "NearestNeighbor";
+    if (!strcmp(key, "citra_texture_sampling")) return p == 0 ? "NearestNeighbor" : "Linear";
+    if (!strcmp(key, "citra_layout_option")) return g_3ds_layout;
+    if (!strcmp(key, "citra_swap_screen")) return "Top Screen";
     if (!strcmp(key, "citra_render_3d")) return "off";
     if (!strcmp(key, "citra_factor_3d")) return "0";
+    if (!strcmp(key, "citra_use_virtual_sd")) return "enabled";
+    if (!strcmp(key, "citra_use_libretro_save_path")) return "LibRetro Default";
+    if (!strcmp(key, "citra_analog_function")) return "c_stick";
+    if (!strcmp(key, "citra_enable_touch_touchscreen")) return "enabled";
+    if (!strcmp(key, "citra_enable_mouse_touchscreen")) return "disabled";
+    if (!strcmp(key, "citra_enable_touch_pointer_timeout")) return "disabled";
     if (!strcmp(key, "citra_enable_motion")) return "disabled";
 
     /* ---- PSP (Manic EMU PPSSPP — IR Interpreter + Vulkan/MoltenVK GPU) ---- */

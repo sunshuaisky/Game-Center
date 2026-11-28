@@ -15,15 +15,16 @@ struct RetroPlayer: View {
     @AppStorage("phone.player.padOpacity") private var padOpacity = 0.86
     @AppStorage(TouchPadHaptics.defaultsKey) private var hapticsEnabled = true
     @AppStorage("phone.player.performanceMode") private var performanceMode = 0
+    @AppStorage("phone.player.3ds.layout") private var threeDSLayout = "default"
     let rom: PhoneLibrary.ROM
     let library: PhoneLibrary
 
     private var isPlayStation: Bool { ["psp", "ps1", "ps2"].contains(rom.platform.id) }
     private var isTwoButton: Bool { ["gb", "gbc", "gba", "famicom"].contains(rom.platform.id) }
     private var hasShoulders: Bool { !["gb", "gbc", "famicom"].contains(rom.platform.id) }
-    private var hasTriggers: Bool { ["ps1", "ps2", "wii"].contains(rom.platform.id) }
+    private var hasTriggers: Bool { ["ps1", "ps2", "wii", "threeDS"].contains(rom.platform.id) }
     private var hasLeftStick: Bool { ["threeDS", "psp", "ps1", "ps2", "wii", "n64"].contains(rom.platform.id) }
-    private var hasRightStick: Bool { ["ps1", "ps2", "wii"].contains(rom.platform.id) }
+    private var hasRightStick: Bool { ["ps1", "ps2", "wii", "threeDS"].contains(rom.platform.id) }
     private var supportsPerformanceTuning: Bool { ["psp", "ps2", "threeDS", "wii"].contains(rom.platform.id) }
 
     private var pauseSubtitle: String {
@@ -35,7 +36,9 @@ struct RetroPlayer: View {
         case "ps2":
             return "PS2 · Metal 硬件加速\(session.jitAvailable ? jitTag : " · 无 JIT 加速")"
         case "threeDS":
-            return "3DS · 兼容模式\(jitTag)"
+            let gpu = session.isHardwareRendered ? "Vulkan" : "软件"
+            let cpu = session.jitAvailable ? "JIT" : "FastInterp"
+            return "3DS · Azahar (\(gpu) · \(cpu))"
         case "wii":
             return "Wii · \(session.isHardwareRendered ? "Vulkan 硬件加速" : "软件渲染")\(jitTag)"
         default:
@@ -234,6 +237,20 @@ struct RetroPlayer: View {
                                 .pickerStyle(.segmented)
                             }
                         }
+                        if rom.platform.id == "threeDS" {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("3DS 双屏布局（Azahar）")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.white.opacity(0.68))
+                                Picker("双屏布局", selection: $threeDSLayout) {
+                                    Text("上下双屏").tag("default")
+                                    Text("左右并排").tag("side_by_side")
+                                    Text("主屏放大").tag("large_screen")
+                                    Text("仅主屏").tag("single_screen")
+                                }
+                                .pickerStyle(.segmented)
+                            }
+                        }
                     }
                     .transition(.opacity)
                 }
@@ -246,10 +263,15 @@ struct RetroPlayer: View {
         .persistentSystemOverlays(.hidden)
         .task {
             syncControllerState()
-            session.start(rom: rom, library: library, performanceMode: performanceMode)
+            session.start(rom: rom, library: library, performanceMode: performanceMode, threeDSLayout: threeDSLayout)
         }
         .onChange(of: performanceMode) { _, mode in
             session.setPerformanceProfile(mode)
+        }
+        .onChange(of: threeDSLayout) { _, layout in
+            if rom.platform.id == "threeDS" {
+                session.setThreeDSLayout(layout)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { _ in
             syncControllerState()
@@ -410,14 +432,10 @@ private final class RetroSession: NSObject, ObservableObject {
     private var audioFrames = 0
     private var audioGeneration = 0
 
-    func start(rom: PhoneLibrary.ROM, library: PhoneLibrary, performanceMode: Int) {
+    func start(rom: PhoneLibrary.ROM, library: PhoneLibrary, performanceMode: Int, threeDSLayout: String = "default") {
         guard !opened, !starting else { return }
         if let runtime = rom.platform.runtime {
-            if runtime == "citra" {
-                error = "未检测到 Manic EMU 3DS 核心（Citra.framework），请通过 Mac 端重新生成并安装最新版 iOS IPA。"
-            } else {
-                error = "此游戏需要通过对应的原生模拟器入口启动。"
-            }
+            error = "此游戏需要通过对应的原生模拟器入口启动（\(runtime)）。"
             return
         }
         starting = true
@@ -454,8 +472,54 @@ private final class RetroSession: NSObject, ObservableObject {
         let worker = self.worker
         RetroCoreWorker.queue.async { [weak self] in
             let openResult: Result<RetroCoreWorker.OpenInfo, Error> = Result {
-                let saves = library.saveFolder(rom)
-                try FileManager.default.createDirectory(at: saves, withIntermediateDirectories: true)
+                let saves: URL
+                if rom.platform.id == "threeDS" {
+                    // 3DS titles share a unified virtual SD card (sdmc) and NAND keyed by Title ID.
+                    // Keep canonical data under Documents/GameLibrary/save/3ds and bridge Azahar/Citra subfolders
+                    // plus any legacy Documents/3DS data so saves stay compatible with iCloud Save Sync.
+                    let fm = FileManager.default
+                    let saveRoot = library.root.appendingPathComponent("save", isDirectory: true)
+                    let canonical = GameSaveLayout.folder(root: library.root, platform: "threeDS")
+                    try fm.createDirectory(at: canonical, withIntermediateDirectories: true)
+                    let legacyCitra = library.documents.appendingPathComponent("3DS", isDirectory: true)
+                    for sub in ["sdmc", "nand"] {
+                        let target = canonical.appendingPathComponent(sub, isDirectory: true)
+                        try fm.createDirectory(at: target, withIntermediateDirectories: true)
+                        let legacySub = legacyCitra.appendingPathComponent(sub, isDirectory: true)
+                        if fm.fileExists(atPath: legacySub.path) {
+                            try GameSaveLayout.migrate(legacySub, to: target, saveRoot: saveRoot)
+                        }
+                        for flavor in ["Azahar", "Citra"] {
+                            let flavorRoot = canonical.appendingPathComponent(flavor, isDirectory: true)
+                            try fm.createDirectory(at: flavorRoot, withIntermediateDirectories: true)
+                            let link = flavorRoot.appendingPathComponent(sub, isDirectory: true)
+                            try GameSaveLayout.migrate(link, to: target, saveRoot: saveRoot)
+                            if (try? fm.destinationOfSymbolicLink(atPath: link.path)) == nil {
+                                try GameSaveLayout.createAlias(at: link, to: target)
+                            }
+                        }
+                    }
+                    // Seed aes_keys.txt from BIOS/3ds or legacy Documents/3DS/sysdata if present.
+                    let keyCandidates = [
+                        library.bios.appendingPathComponent("3ds/aes_keys.txt"),
+                        legacyCitra.appendingPathComponent("sysdata/aes_keys.txt")
+                    ]
+                    if let keySrc = keyCandidates.first(where: { fm.fileExists(atPath: $0.path) }) {
+                        for dir in [canonical.appendingPathComponent("sysdata"),
+                                    canonical.appendingPathComponent("Azahar/sysdata"),
+                                    canonical.appendingPathComponent("Citra/sysdata")] {
+                            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                            let dst = dir.appendingPathComponent("aes_keys.txt")
+                            if !fm.fileExists(atPath: dst.path) {
+                                try? fm.copyItem(at: keySrc, to: dst)
+                            }
+                        }
+                    }
+                    saves = canonical
+                } else {
+                    saves = library.saveFolder(rom)
+                    try FileManager.default.createDirectory(at: saves, withIntermediateDirectories: true)
+                }
                 let bios = library.bios.appendingPathComponent(rom.platform.folder)
                 try FileManager.default.createDirectory(at: bios, withIntermediateDirectories: true)
                 // Ensure bundled BIOS / PPSSPP / Dolphin assets are fully copied before opening the core.
@@ -479,8 +543,9 @@ private final class RetroSession: NSObject, ObservableObject {
                     rom: rom.url.path,
                     bios: bios.path,
                     saves: saves.path,
-                    moltenVKPath: rom.platform.id == "threeDS" ? nil : moltenVKPath,
-                    performanceProfile: performanceMode
+                    moltenVKPath: moltenVKPath,
+                    performanceProfile: performanceMode,
+                    threeDSLayout: rom.platform.id == "threeDS" ? threeDSLayout : nil
                 )
             }
             DispatchQueue.main.async {
@@ -523,6 +588,13 @@ private final class RetroSession: NSObject, ObservableObject {
         let worker = worker
         RetroCoreWorker.queue.async {
             worker.setPerformanceProfile(profile)
+        }
+    }
+
+    func setThreeDSLayout(_ layout: String) {
+        let worker = worker
+        RetroCoreWorker.queue.async {
+            worker.setThreeDSLayout(layout)
         }
     }
 

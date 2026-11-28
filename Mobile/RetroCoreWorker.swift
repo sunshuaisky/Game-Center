@@ -27,7 +27,8 @@ final class RetroCoreWorker: @unchecked Sendable {
         bios: String,
         saves: String,
         moltenVKPath: String?,
-        performanceProfile: Int
+        performanceProfile: Int,
+        threeDSLayout: String? = nil
     ) throws -> OpenInfo {
         if let moltenVKPath, !moltenVKPath.isEmpty {
             gc_retro_set_moltenvk_path(moltenVKPath)
@@ -35,6 +36,9 @@ final class RetroCoreWorker: @unchecked Sendable {
             gc_retro_set_moltenvk_path(nil)
         }
         gc_retro_set_performance_profile(Int32(performanceProfile))
+        if let threeDSLayout {
+            gc_retro_set_3ds_layout(threeDSLayout)
+        }
         guard let core = gc_retro_open(module, rom, bios, saves) else {
             throw Failure(String(cString: gc_retro_error()))
         }
@@ -57,6 +61,13 @@ final class RetroCoreWorker: @unchecked Sendable {
         gc_retro_set_performance_profile(Int32(profile))
         if let core {
             gc_retro_apply_performance_profile(core, Int32(profile))
+        }
+    }
+
+    func setThreeDSLayout(_ layout: String) {
+        gc_retro_set_3ds_layout(layout)
+        if let core {
+            gc_retro_apply_3ds_layout(core, layout)
         }
     }
 

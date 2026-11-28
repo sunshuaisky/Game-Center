@@ -510,24 +510,27 @@ static VkInstance create_instance_wrapper(void *opaque, const VkInstanceCreateIn
     GCRetroVulkanHost *vk = (GCRetroVulkanHost *)opaque;
     VkInstanceCreateInfo info = *in_info;
     bool need_portability = has_instance_ext(vk, "VK_KHR_portability_enumeration");
-    bool already_has = false;
+    bool need_props2 = has_instance_ext(vk, "VK_KHR_get_physical_device_properties2");
+    bool has_portability = false;
+    bool has_props2 = false;
     for (uint32_t i = 0; i < info.enabledExtensionCount; ++i) {
-        if (strcmp(info.ppEnabledExtensionNames[i], "VK_KHR_portability_enumeration") == 0) {
-            already_has = true;
-            break;
-        }
+        if (strcmp(info.ppEnabledExtensionNames[i], "VK_KHR_portability_enumeration") == 0) has_portability = true;
+        if (strcmp(info.ppEnabledExtensionNames[i], "VK_KHR_get_physical_device_properties2") == 0) has_props2 = true;
     }
+    uint32_t extra = (need_portability && !has_portability ? 1u : 0u) + (need_props2 && !has_props2 ? 1u : 0u);
     const char **exts = NULL;
-    if (need_portability && !already_has) {
-        exts = calloc(info.enabledExtensionCount + 1, sizeof(const char *));
+    if (extra > 0) {
+        exts = calloc(info.enabledExtensionCount + extra, sizeof(const char *));
         if (exts) {
             for (uint32_t i = 0; i < info.enabledExtensionCount; ++i) exts[i] = info.ppEnabledExtensionNames[i];
-            exts[info.enabledExtensionCount] = "VK_KHR_portability_enumeration";
+            uint32_t idx = info.enabledExtensionCount;
+            if (need_portability && !has_portability) exts[idx++] = "VK_KHR_portability_enumeration";
+            if (need_props2 && !has_props2) exts[idx++] = "VK_KHR_get_physical_device_properties2";
             info.ppEnabledExtensionNames = exts;
-            info.enabledExtensionCount += 1;
-            info.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+            info.enabledExtensionCount = idx;
         }
-    } else if (need_portability) {
+    }
+    if (need_portability) {
         info.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
     }
     VkInstance instance = NULL;

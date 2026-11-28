@@ -110,8 +110,8 @@ if [[ "$sdk" == iphoneos ]]; then
   /usr/bin/python3 - "$request/platforms.json" <<'PYMODULES' > "$work/modules"
 import json, sys
 for item in json.load(open(sys.argv[1])):
-    if item.get("runtime") or item.get("id") == "psp":
-        # Native runtimes (cemu/citra/vita3k) and Manic EMU PSP are staged via fetch-ios-native.py.
+    if item.get("runtime") or item.get("id") in ("psp", "threeDS"):
+        # Native runtimes (cemu/vita3k) and Manic EMU Azahar/PPSSPP are staged via fetch-ios-native.py.
         continue
     name = item["module"]
     if not name.endswith(".dylib"):
@@ -209,11 +209,14 @@ PYPS1
   native_runtimes=$(/usr/bin/python3 - "$request/platforms.json" <<'PYNATIVE'
 import json, sys
 platforms = json.load(open(sys.argv[1]))
-wanted = {p["runtime"] for p in platforms if p.get("runtime") in {"cemu", "citra", "vita3k"}}
+wanted = {p["runtime"] for p in platforms if p.get("runtime") in {"cemu", "vita3k"}}
+if any(p.get("id") == "threeDS" for p in platforms):
+    wanted.add("manic-azahar")
 if any(p.get("id") == "psp" for p in platforms):
     wanted.add("manic-ppsspp")
-# Stage cemu before citra/manic-ppsspp so ManicEMU's newer MoltenVK.framework wins cleanly.
-order = ["cemu", "citra", "manic-ppsspp", "vita3k"]
+# Stage manic-azahar/manic-ppsspp before cemu so MuffinEMU's newer MoltenVK 1.4.3 wins cleanly
+# (required by Vita3KCore and Cemu Vulkan, and ABI-compatible with Azahar/PPSSPP).
+order = ["manic-azahar", "manic-ppsspp", "cemu", "vita3k"]
 print(",".join(r for r in order if r in wanted))
 PYNATIVE
 )

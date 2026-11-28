@@ -13,6 +13,7 @@ import GameCenterSaveSupport
 
 private final class Vita3KBridge: @unchecked Sendable {
     typealias IntVoid = @convention(c) () -> Int32
+    typealias CStrVoid = @convention(c) () -> UnsafePointer<CChar>?
     typealias UInt64Void = @convention(c) () -> UInt64
     typealias VoidVoid = @convention(c) () -> Void
     typealias VoidInt = @convention(c) (Int32) -> Void
@@ -35,6 +36,7 @@ private final class Vita3KBridge: @unchecked Sendable {
     let csDebugged: IntVoid
     let jitPrepare: IntVoid
     let jitValidateAlive: IntVoid
+    let jitReport: CStrVoid?
     let setLayer: VoidPtr
     let setSize: VoidIntInt
     let sessionInit: SessionInit
@@ -60,6 +62,7 @@ private final class Vita3KBridge: @unchecked Sendable {
     let inputVirtualEnabled: VoidInt
     let inputVirtualButtons: VirtualButtons
     let inputVirtualAxes: VirtualAxes
+    let inputGamepadCount: IntVoid?
 
     static var isAvailable: Bool {
         FileManager.default.fileExists(atPath: frameworkBinaryPath)
@@ -101,10 +104,15 @@ private final class Vita3KBridge: @unchecked Sendable {
             }
             return unsafeBitCast(ptr, to: type)
         }
+        func optSym<T>(_ name: String, as type: T.Type) -> T? {
+            guard let ptr = dlsym(handle, name) else { return nil }
+            return unsafeBitCast(ptr, to: type)
+        }
         do {
             csDebugged = try sym("vita3k_ios_cs_debugged", as: IntVoid.self)
             jitPrepare = try sym("vita3k_ios_jit_prepare", as: IntVoid.self)
             jitValidateAlive = try sym("vita3k_ios_jit_validate_alive", as: IntVoid.self)
+            jitReport = optSym("vita3k_ios_jit_report", as: CStrVoid.self)
             setLayer = try sym("vita3k_ios_frame_host_set_layer", as: VoidPtr.self)
             setSize = try sym("vita3k_ios_frame_host_set_size", as: VoidIntInt.self)
             sessionInit = try sym("vita3k_ios_session_init", as: SessionInit.self)
@@ -130,6 +138,7 @@ private final class Vita3KBridge: @unchecked Sendable {
             inputVirtualEnabled = try sym("vita3k_ios_input_virtual_enabled", as: VoidInt.self)
             inputVirtualButtons = try sym("vita3k_ios_input_virtual_buttons", as: VirtualButtons.self)
             inputVirtualAxes = try sym("vita3k_ios_input_virtual_axes", as: VirtualAxes.self)
+            inputGamepadCount = optSym("vita3k_ios_input_gamepad_count", as: IntVoid.self)
         } catch {
             dlclose(handle)
             throw error
@@ -174,6 +183,15 @@ private final class Vita3KBridge: @unchecked Sendable {
 
     func report() -> String {
         readBuffer(8192, sessionReport)
+    }
+
+    func jitReportText() -> String {
+        guard let fn = jitReport, let ptr = fn() else { return "" }
+        return String(cString: ptr).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func gamepadCount() -> Int {
+        Int(inputGamepadCount?() ?? 0)
     }
 
     func setConfig(titleID: String, key: String, value: String) {
@@ -326,7 +344,8 @@ final class VitaMetalSurfaceView: UIView {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
             let (x, y) = touchPixels(touch)
-            onTouchEvent?(3, fingerID(for: touch), x, y)
+            // Deliver cancelled touches as "up" (2) so no finger sticks in Vita3K.
+            onTouchEvent?(2, fingerID(for: touch), x, y)
             fingerIDs[ObjectIdentifier(touch)] = nil
         }
     }
@@ -355,9 +374,11 @@ private final class VitaSession: NSObject, ObservableObject {
 
     let surfaceView = VitaMetalSurfaceView()
     private var bridge: Vita3KBridge?
+    private var baseURL: URL?
     private var closing = false
     private var launched = false
     private var pollTimer: Timer?
+    private var pollTicks = 0
     private var lastFrameCount: UInt64 = 0
     private var lastFrameSample = CFAbsoluteTimeGetCurrent()
 
@@ -406,6 +427,14 @@ private final class VitaSession: NSObject, ObservableObject {
                 }
             }
         }
+        // Sanitize config.yml before session_init: MoltenVK on iOS ships without
+        // VK_LAYER_KHRONOS_validation, so validation-layer: true breaks Vulkan init.
+        let configFile = base.appendingPathComponent("config/config.yml")
+        if let yaml = try? String(contentsOf: configFile, encoding: .utf8),
+           yaml.contains("validation-layer: true") {
+            let fixed = yaml.replacingOccurrences(of: "validation-layer: true", with: "validation-layer: false")
+            try? fixed.write(to: configFile, atomically: true, encoding: .utf8)
+        }
         return base
     }
 
@@ -426,7 +455,7 @@ private final class VitaSession: NSObject, ObservableObject {
             ("fps_hack", performanceMode == 0 ? "1" : "0"),
             ("resolution_multiplier", String(format: "%.2g", res)),
             ("anisotropic_filtering", performanceMode == 0 ? "1" : (performanceMode == 1 ? "2" : "4")),
-            ("log_level", "6")
+            ("log_level", "3")
         ]
         for (key, value) in settings {
             bridge.setConfig(titleID: titleID, key: key, value: value)
@@ -451,6 +480,7 @@ private final class VitaSession: NSObject, ObservableObject {
             let bridge = try Vita3KBridge.shared()
             self.bridge = bridge
             let base = try Self.prepareSandbox(library: library, platform: rom.platform)
+            self.baseURL = base
             // Must be called on the main thread (initializes SDL audio subsystem).
             try bridge.ensureSessionInitialized(basePath: base.path)
             self.firmwareInstalled = (bridge.sessionFirmwareMask() & 0b111) != 0
@@ -489,32 +519,8 @@ private final class VitaSession: NSObject, ObservableObject {
         performanceMode: Int,
         resolutionScale: Double
     ) async {
-        // 1. Check / prepare JIT arena (Vita3K dynarmic requires JIT on iOS device).
-        statusText = "正在检测 JIT 加速环境…"
-        let jitOK: Bool = await Task.detached(priority: .userInitiated) {
-            #if targetEnvironment(simulator)
-            return bridge.jitPrepare() == 0
-            #else
-            if bridge.jitValidateAlive() == 0 { return true }
-            for _ in 0..<4 {
-                if bridge.csDebugged() == 1 { break }
-                try? await Task.sleep(for: .milliseconds(350))
-            }
-            guard bridge.csDebugged() == 1 else { return false }
-            return bridge.jitPrepare() == 0
-            #endif
-        }.value
-
-        guard !closing else { return }
-        jitReady = jitOK
-        if !jitOK {
-            starting = false
-            jitRequiredError = true
-            error = "PS Vita 核心（Vita3K）需要启用 JIT 才能流畅运行。\n\n请通过 StikDebug / SideStore / TrollStore 为 Game Center 附加 JIT 后，点击下方「重试检测 JIT」直接启动游戏。"
-            return
-        }
-
-        // 2. Ensure ROM is installed in Vita3K's ux0/app/<TITLE_ID>.
+        // 1. Ensure ROM is installed in Vita3K's ux0/app/<TITLE_ID> first so game &
+        // firmware readiness are verified even before JIT is attached.
         statusText = "正在检查并安装 PS Vita 游戏数据…"
         let romURL = rom.url
         let romKey = rom.url.lastPathComponent
@@ -536,7 +542,77 @@ private final class VitaSession: NSObject, ObservableObject {
         activeTitleID = titleID
         applyZetaPreset(titleID: titleID, performanceMode: performanceMode, resolutionScale: resolutionScale)
 
-        // 3. Wait for CAMetalLayer to have valid pixel dimensions, then hand layer & launch.
+        // 2. Check / prepare JIT arena matching Veeb CoreController.checkJIT():
+        // Vita3KCore only compiles the Dynarmic JIT backend (no interpreter on iOS).
+        // On iOS 26+ with TXM, StikDebug needs ~2s after CS_DEBUGGED=1 so universal.js
+        // finishes installing its brk #0xf00d handler before jit_prepare() runs.
+        statusText = "正在检测 JIT 加速环境（\(titleID)）…"
+        let jitResult: (ready: Bool, csDebugged: Bool, report: String) = await Task.detached(priority: .userInitiated) {
+            #if targetEnvironment(simulator)
+            let ok = bridge.jitPrepare() == 0
+            return (ok, true, bridge.jitReportText())
+            #else
+            if bridge.jitValidateAlive() == 0 {
+                return (true, true, "")
+            }
+            for _ in 0..<6 {
+                if bridge.csDebugged() == 1 { break }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            guard bridge.csDebugged() == 1 else {
+                return (false, false, bridge.jitReportText())
+            }
+            // Match Veeb: give StikDebug universal.js 2s to attach its BRK handler.
+            try? await Task.sleep(for: .seconds(2))
+            if bridge.jitPrepare() == 0 {
+                return (true, true, "")
+            }
+            try? await Task.sleep(for: .seconds(1))
+            let ok = bridge.jitPrepare() == 0
+            return (ok, true, bridge.jitReportText())
+            #endif
+        }.value
+
+        guard !closing else { return }
+        jitReady = jitResult.ready
+        if !jitResult.ready {
+            starting = false
+            jitRequiredError = true
+            let fwState = firmwareInstalled ? "已安装" : "未检测到（建议导入 PSVUPDAT.PUP）"
+            let diagSummary = jitResult.report.split(separator: "\n").prefix(4).joined(separator: "\n")
+            if !jitResult.csDebugged {
+                error = """
+                游戏 \(titleID) 已就绪（固件：\(fwState)），但当前未启用 JIT（CS_DEBUGGED=0）。
+
+                PS Vita 核心（Vita3K Dynarmic）在 iOS 上无解释器回退，必须通过 StikDebug（启用 Universal 脚本）为 Game Center 附加 JIT 后，点击下方「重试检测 JIT」启动。
+                """
+            } else {
+                let extra = diagSummary.isEmpty ? "" : "\n\n诊断信息：\n\(diagSummary)"
+                error = """
+                已检测到调试附加（CS_DEBUGGED=1），但 iOS TXM JIT 内存区初始化失败。
+
+                请在 StikDebug 中启用 Universal 脚本（brk #0xf00d）后重新打开 Game Center，再点击「重试检测 JIT」。\(extra)
+                """
+            }
+            return
+        }
+
+        // 3. Wait for any previous session teardown before registering the new layer.
+        if bridge.sessionIsActive() == 1 {
+            statusText = "正在等待上一个 PS Vita 会话退出…"
+            for _ in 0..<75 {
+                if bridge.sessionIsActive() == 0 || closing { break }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            guard !closing else { return }
+            if bridge.sessionIsActive() == 1 {
+                starting = false
+                error = "上一个 PS Vita 会话尚未完全释放，请稍后再试或重新打开 Game Center。"
+                return
+            }
+        }
+
+        // 4. Wait for CAMetalLayer to have valid pixel dimensions, then hand layer & launch.
         statusText = "正在启动 \(titleID)（Vulkan / MoltenVK）…"
         for _ in 0..<25 {
             surfaceView.applyDrawableSize()
@@ -566,6 +642,29 @@ private final class VitaSession: NSObject, ObservableObject {
         startStatusPolling()
     }
 
+    private nonisolated static func findParamSFO(in url: URL) -> URL? {
+        let fm = FileManager.default
+        var current = url
+        for _ in 0..<4 {
+            let sfo = current.appendingPathComponent("sce_sys/param.sfo")
+            if fm.fileExists(atPath: sfo.path) {
+                return sfo
+            }
+            guard let items = try? fm.contentsOfDirectory(
+                at: current,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { break }
+            let subdirs = items.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            if let direct = subdirs.first(where: { fm.fileExists(atPath: $0.appendingPathComponent("sce_sys/param.sfo").path) }) {
+                return direct.appendingPathComponent("sce_sys/param.sfo")
+            }
+            guard subdirs.count == 1 else { break }
+            current = subdirs[0]
+        }
+        return nil
+    }
+
     private nonisolated static func resolveOrInstallTitleID(
         bridge: Vita3KBridge,
         romURL: URL,
@@ -575,9 +674,9 @@ private final class VitaSession: NSObject, ObservableObject {
         let beforeList = bridge.installedAppIDs()
         let beforeSet = Set(beforeList)
 
-        // Direct Vita game folder with sce_sys/param.sfo
-        let sfoURL = romURL.appendingPathComponent("sce_sys/param.sfo")
-        if FileManager.default.fileExists(atPath: sfoURL.path),
+        // Direct or nested Vita game folder (e.g. MaiDump .../PCSH10079/sce_sys/param.sfo)
+        let sfoURL = findParamSFO(in: romURL)
+        if let sfoURL,
            let id = MobileLibraryFormat.sfoString("TITLE_ID", at: sfoURL), !id.isEmpty,
            beforeSet.contains(id) {
             saveMappedTitleID(id, for: romKey)
@@ -601,11 +700,12 @@ private final class VitaSession: NSObject, ObservableObject {
             return .failure(Vita3KBridge.Failure("无法获取 PS Vita 安装缓存目录。"))
         }
         let fm = FileManager.default
-        let staged = stagingDir.appendingPathComponent("gc-\(UUID().uuidString)-\(romURL.lastPathComponent)")
+        let sourceToStage = sfoURL?.deletingLastPathComponent().deletingLastPathComponent() ?? romURL
+        let staged = stagingDir.appendingPathComponent("gc-\(UUID().uuidString)-\(sourceToStage.lastPathComponent)")
         do {
             try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
             if fm.fileExists(atPath: staged.path) { try fm.removeItem(at: staged) }
-            try fm.copyItem(at: romURL, to: staged)
+            try fm.copyItem(at: sourceToStage, to: staged)
         } catch {
             return .failure(Vita3KBridge.Failure("准备 PS Vita 游戏安装包失败：\(error.localizedDescription)"))
         }
@@ -621,7 +721,7 @@ private final class VitaSession: NSObject, ObservableObject {
             return .failure(Vita3KBridge.Failure("安装 PS Vita 游戏失败（错误码 \(rc)）：" + (detail.isEmpty ? "请确认文件为有效的 .vpk / .zip / .pkg 或解包游戏目录。" : detail)))
         }
 
-        if let sfoID = MobileLibraryFormat.sfoString("TITLE_ID", at: sfoURL), afterSet.contains(sfoID) {
+        if let sfoURL, let sfoID = MobileLibraryFormat.sfoString("TITLE_ID", at: sfoURL), afterSet.contains(sfoID) {
             saveMappedTitleID(sfoID, for: romKey)
             return .success(sfoID)
         }
@@ -665,6 +765,7 @@ private final class VitaSession: NSObject, ObservableObject {
 
     private func startStatusPolling() {
         pollTimer?.invalidate()
+        pollTicks = 0
         lastFrameCount = bridge?.sessionFrameCount() ?? 0
         lastFrameSample = CFAbsoluteTimeGetCurrent()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
@@ -674,8 +775,17 @@ private final class VitaSession: NSObject, ObservableObject {
         }
     }
 
+    private func recentVitaLogTail() -> String {
+        guard let baseURL else { return "" }
+        let logURL = baseURL.appendingPathComponent("logs/vita3k.log")
+        guard let text = try? String(contentsOf: logURL, encoding: .utf8) else { return "" }
+        let tail = text.split(separator: "\n").suffix(8).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return tail
+    }
+
     private func pollSessionStatus() {
         guard let bridge, !closing else { return }
+        pollTicks += 1
         let phase = bridge.sessionPhase()
         if phase == 2 { // Running
             if starting { starting = false }
@@ -688,14 +798,24 @@ private final class VitaSession: NSObject, ObservableObject {
                 lastFrameCount = count
                 lastFrameSample = now
             }
+            // Match Veeb: probe JIT grant every ~12s (30 ticks * 0.4s) so an
+            // expired StikDebug grant surfaces cleanly instead of crashing.
+            if pollTicks % 30 == 0, bridge.jitValidateAlive() != 0 {
+                jitReady = false
+                jitRequiredError = true
+                setBackground(true)
+                error = "PS Vita JIT 授权已失效，请重新通过 StikDebug（Universal 脚本）打开 Game Center。"
+            }
         } else if phase == 4 || bridge.sessionLaunchFailed() == 1 {
             pollTimer?.invalidate()
             pollTimer = nil
             starting = false
             launched = false
             let detail = bridge.report().trimmingCharacters(in: .whitespacesAndNewlines)
+            let logTail = recentVitaLogTail()
+            let logBlock = logTail.isEmpty ? "" : "\n\nVita3K 日志：\n\(logTail)"
             let fwHint = firmwareInstalled ? "" : "\n提示：尚未检测到 PS Vita 系统固件（PSVUPDAT.PUP），请在菜单中导入官方固件后重试。"
-            error = "PS Vita 游戏启动失败。\n\(detail)\(fwHint)"
+            error = "PS Vita 游戏启动失败。\n\(detail)\(logBlock)\(fwHint)"
         }
     }
 
