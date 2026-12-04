@@ -950,6 +950,7 @@ struct PlayerPauseOverlay<ExtraContent: View>: View {
     let onResume: () -> Void
     let onExit: () -> Void
     @ViewBuilder let extraContent: () -> ExtraContent
+    @State private var confirmingExit = false
 
     init(
         title: String,
@@ -976,15 +977,15 @@ struct PlayerPauseOverlay<ExtraContent: View>: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black.opacity(0.64)
-                .ignoresSafeArea()
-                .onTapGesture {
-                    if !isExiting { onResume() }
-                }
+        GeometryReader { geometry in
+            ZStack {
+                Color.black.opacity(0.64)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        if !isExiting { onResume() }
+                    }
 
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 12) {
                     HStack(alignment: .top, spacing: 12) {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(title)
@@ -1008,7 +1009,8 @@ struct PlayerPauseOverlay<ExtraContent: View>: View {
                         .disabled(isExiting)
                     }
 
-                    VStack(alignment: .leading, spacing: 12) {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 12) {
                         Toggle("显示虚拟按键", isOn: $showVirtualPad)
                             .font(.system(size: 13, weight: .medium))
                             .tint(.white)
@@ -1033,11 +1035,13 @@ struct PlayerPauseOverlay<ExtraContent: View>: View {
                             .font(.system(size: 13, weight: .medium))
                             .tint(.white)
 
-                        extraContent()
+                            extraContent()
+                        }
+                        .padding(14)
+                        .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.10), lineWidth: 0.75))
                     }
-                    .padding(14)
-                    .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.10), lineWidth: 0.75))
+                    .scrollBounceBehavior(.basedOnSize)
 
                     VStack(spacing: 9) {
                         Button(action: onResume) {
@@ -1051,8 +1055,10 @@ struct PlayerPauseOverlay<ExtraContent: View>: View {
                         .buttonStyle(PhoneTactileButtonStyle())
                         .disabled(isExiting)
 
-                        Button(action: onExit) {
-                            Text(isExiting ? "正在保存并退出…" : "保存并退出游戏")
+                        Button {
+                            confirmingExit = true
+                        } label: {
+                            Text(isExiting ? "正在退出…" : "退出游戏")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(Color(red: 1.0, green: 0.52, blue: 0.56))
                                 .frame(maxWidth: .infinity)
@@ -1065,16 +1071,22 @@ struct PlayerPauseOverlay<ExtraContent: View>: View {
                     }
                 }
                 .padding(20)
+                .frame(width: min(360, max(0, geometry.size.width - 32)),
+                       height: max(0, geometry.size.height - 32))
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .background(Color(white: 0.08).opacity(0.76), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Color.white.opacity(0.16), lineWidth: 0.75))
+                .shadow(color: .black.opacity(0.65), radius: 32, y: 14)
             }
-            .scrollBounceBehavior(.basedOnSize)
-            .frame(maxWidth: 360)
-            .fixedSize(horizontal: false, vertical: true)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .background(Color(white: 0.08).opacity(0.76), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Color.white.opacity(0.16), lineWidth: 0.75))
-            .shadow(color: .black.opacity(0.65), radius: 32, y: 14)
-            .padding(16)
+            .frame(width: geometry.size.width, height: geometry.size.height)
         }
+        .ignoresSafeArea()
         .preferredColorScheme(.dark)
+        .alert("退出游戏？", isPresented: $confirmingExit) {
+            Button("取消", role: .cancel) { }
+            Button("退出游戏", role: .destructive, action: onExit)
+        } message: {
+            Text("当前游戏将结束。")
+        }
     }
 }
