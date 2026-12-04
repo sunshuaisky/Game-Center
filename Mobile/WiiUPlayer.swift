@@ -20,6 +20,8 @@ final class NativeMetalView: UIView {
         autoresizingMask = [.flexibleWidth, .flexibleHeight]
         if let metalLayer = layer as? CAMetalLayer {
             metalLayer.isOpaque = true
+            metalLayer.framebufferOnly = true
+            metalLayer.maximumDrawableCount = 3
             metalLayer.presentsWithTransaction = false
             metalLayer.backgroundColor = UIColor.black.cgColor
         }
@@ -37,7 +39,8 @@ final class NativeMetalView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         guard window != nil else { return }
-        let scale = window?.screen.nativeScale ?? traitCollection.displayScale
+        let native = window?.screen.nativeScale ?? traitCollection.displayScale
+        let scale = min(native, max(1, 1280 / max(1, max(bounds.width, bounds.height))))
         if contentScaleFactor != scale {
             contentScaleFactor = scale
         }
@@ -63,6 +66,7 @@ private final class WiiUCore: @unchecked Sendable {
     typealias Route = @convention(c) (Bool, Bool) -> Void
     typealias Available = @convention(c) () -> Bool
     typealias SetInt = @convention(c) (Int32) -> Void
+    typealias SetIntInt = @convention(c) (Int32, Int32) -> Void
     typealias SetFloat = @convention(c) (Float) -> Void
     typealias SetBool = @convention(c) (Bool) -> Void
     typealias SetBoolInt = @convention(c) (Bool, Int32) -> Void
@@ -98,6 +102,7 @@ private final class WiiUCore: @unchecked Sendable {
     let setFullSpeedRenders: SetBoolInt?
     let setAsyncShaderCompile: SetBool?
     let setFramebufferFetch: SetBool?
+    let setEmulateMissingEffects: SetBool?
     let setCpuCoreMode: SetInt?
     let setUpscaleFilter: SetInt?
     let setDownscaleFilter: SetInt?
@@ -105,6 +110,7 @@ private final class WiiUCore: @unchecked Sendable {
     let setDisplayGamma: SetFloat?
     let setSkipHiddenScreen: SetBoolBool?
     let setVisibleOutputs: SetBoolBool?
+    let setOutputRefreshRates: SetIntInt?
     let setTimebaseAutoEnabled: SetBool?
     let setVSyncEnabled: SetBool?
     let setLowPowerMode: SetBool?
@@ -123,11 +129,6 @@ private final class WiiUCore: @unchecked Sendable {
     }
 
     private init() throws {
-        // Preload MoltenVK if bundled so Vulkan fallback works cleanly alongside native Metal.
-        let mvkPath = Bundle.main.bundleURL.appendingPathComponent("Frameworks/MoltenVK.framework/MoltenVK").path
-        if FileManager.default.fileExists(atPath: mvkPath) {
-            setenv("MUFFIN_MOLTENVK_PATH", mvkPath, 0)
-        }
         let path = Bundle.main.bundleURL.appendingPathComponent("Frameworks/Cemu.framework/Cemu").path
         guard let library = dlopen(path, RTLD_NOW | RTLD_LOCAL) else {
             let reason = dlerror().map { String(cString: $0) } ?? ""
@@ -168,6 +169,7 @@ private final class WiiUCore: @unchecked Sendable {
             setFavourAccuracy = optionalSymbol("cemu_bridge_set_favour_accuracy", as: SetBool.self)
             setFullSpeedRenders = optionalSymbol("cemu_bridge_set_full_speed_renders", as: SetBoolInt.self)
             setAsyncShaderCompile = optionalSymbol("cemu_bridge_set_async_shader_compile", as: SetBool.self)
+            setEmulateMissingEffects = optionalSymbol("cemu_bridge_set_emulate_missing_effects", as: SetBool.self)
             setFramebufferFetch = optionalSymbol("cemu_bridge_set_framebuffer_fetch", as: SetBool.self)
             setCpuCoreMode = optionalSymbol("cemu_bridge_set_cpu_core_mode", as: SetInt.self)
             setUpscaleFilter = optionalSymbol("cemu_bridge_set_upscale_filter", as: SetInt.self)
@@ -176,6 +178,7 @@ private final class WiiUCore: @unchecked Sendable {
             setDisplayGamma = optionalSymbol("cemu_bridge_set_display_gamma", as: SetFloat.self)
             setSkipHiddenScreen = optionalSymbol("cemu_bridge_set_skip_hidden_screen", as: SetBoolBool.self)
             setVisibleOutputs = optionalSymbol("cemu_bridge_set_visible_outputs", as: SetBoolBool.self)
+            setOutputRefreshRates = optionalSymbol("cemu_bridge_set_output_refresh_rates", as: SetIntInt.self)
             setTimebaseAutoEnabled = optionalSymbol("cemu_bridge_set_timebase_auto_enabled", as: SetBool.self)
             setVSyncEnabled = optionalSymbol("cemu_bridge_set_vsync_enabled", as: SetBool.self)
             setLowPowerMode = optionalSymbol("cemu_bridge_set_low_power_mode", as: SetBool.self)
@@ -207,15 +210,14 @@ private final class WiiUCore: @unchecked Sendable {
 
     @MainActor
     func registerSurface(_ view: NativeMetalView, width: Int32, height: Int32, scale: Double) {
-        // Deliberately passRetained (matching MuffinEMU GameManager.registerRenderSurface):
-        // MetalLayerHandle holds a bare CA::MetalLayer* that must outlive title teardown.
-        let pointer = Unmanaged.passRetained(view).toOpaque()
+        // The session retains both views until the renderer has stopped.
+        let pointer = Unmanaged.passUnretained(view).toOpaque()
         surface(pointer, width, height, scale)
     }
 
     @MainActor
     func registerPad(_ view: NativeMetalView, width: Int32, height: Int32, scale: Double) {
-        let pointer = Unmanaged.passRetained(view).toOpaque()
+        let pointer = Unmanaged.passUnretained(view).toOpaque()
         registerPadSurface?(pointer, width, height, scale)
     }
 
@@ -394,57 +396,38 @@ private final class WiiUSession: NSObject, ObservableObject {
     nonisolated private static func applyPerformanceTuning(
         core: WiiUCore,
         performanceMode: Int,
-        graphicsAPI: Int,
         screenMode: Int,
         padSurfaceActive: Bool
     ) {
-        // Match MuffinEMU defaults: recompiler ON (bridge auto-falls back to interpreter without JIT),
-        // Auto CPU core mode (never forces 3 threads on 2-P-core iPhones), Metal default backend.
-        core.setGraphicsAPI?(Int32(graphicsAPI))
+        // Always use native Metal (API = 2): MuffinEMU's first-class iOS backend with native
+        // MSL shaders, framebuffer fetch, and lower memory footprint (Vulkan/MoltenVK crashes on A16).
+        core.setGraphicsAPI?(2)
         core.setRecompiler?(true)
         core.setCpuCoreMode?(0) // Auto
         core.setFramebufferFetch?(true)
+        core.setEmulateMissingEffects?(true)
         core.setLowPowerMode?(false)
         core.setDisplayGamma?(0.0) // sRGB
-        core.setStretchToFill?(false)
+        core.setStretchToFill?(true)
         core.setVSyncEnabled?(true)
-        // Never skip hidden screen outputs: GamePad-primary games (e.g. Tipping Stars / Splatoon)
-        // and TV/GamePad toggles need both scanbuffers rendered cleanly.
-        core.setSkipHiddenScreen?(false, false)
-        // Bit 0 (tv) controls the main tvView surface; MUST remain true!
-        // outputSources bit 0 switches whether tvView displays TV (false) or GamePad (true).
-        core.route(screenMode == 1, false)
-        core.setVisibleOutputs?(true, padSurfaceActive)
+        // Wii U scanout is 60 Hz even on ProMotion displays. Advertising 120 Hz
+        // makes Cemu schedule extra presents and can cause uneven frame pacing.
+        core.setOutputRefreshRates?(60, 60)
+        core.setSkipHiddenScreen?(screenMode == 1, screenMode == 0)
+        core.route(false, false)
+        core.setVisibleOutputs?(screenMode != 1, screenMode != 0 && padSurfaceActive)
 
-        switch performanceMode {
-        case 0: // 极致流畅 (MuffinEMU smooth preset)
-            core.setFavourAccuracy?(false)
-            core.setFavourPerformance?(true)
-            core.setAsyncShaderCompile?(true)
-            core.setFullSpeedRenders?(true, 1) // skip shader-compile hitches
-            core.setUpscaleFilter?(0)
-            core.setDownscaleFilter?(0)
-            core.setTimebaseAutoEnabled?(true)
-        case 1: // 均衡
-            core.setFavourAccuracy?(false)
-            core.setFavourPerformance?(true)
-            core.setAsyncShaderCompile?(true)
-            core.setFullSpeedRenders?(true, 0)
-            core.setUpscaleFilter?(0)
-            core.setDownscaleFilter?(0)
-            core.setTimebaseAutoEnabled?(true)
-        default: // 2: 高画质
-            core.setFavourPerformance?(false)
-            core.setFavourAccuracy?(true)
-            core.setAsyncShaderCompile?(false)
-            core.setFullSpeedRenders?(false, 0)
-            core.setUpscaleFilter?(1)
-            core.setDownscaleFilter?(0)
-            core.setTimebaseAutoEnabled?(false)
-        }
+        // Shader mode zero waits for a complete frame on first use.
+        core.setFavourPerformance?(performanceMode == 0)
+        core.setFavourAccuracy?(performanceMode == 2)
+        core.setFullSpeedRenders?(true, 0)
+        core.setAsyncShaderCompile?(false)
+        core.setUpscaleFilter?(performanceMode == 2 ? 1 : 0)
+        core.setDownscaleFilter?(0)
+        core.setTimebaseAutoEnabled?(performanceMode != 2)
     }
 
-    func updatePerformanceTuning(performanceMode: Int, graphicsAPI: Int) {
+    func updatePerformanceTuning(performanceMode: Int) {
         guard let core, !closing else { return }
         let mode = screenMode
         let padActive = padSurfaceRegistered
@@ -452,14 +435,13 @@ private final class WiiUSession: NSObject, ObservableObject {
             Self.applyPerformanceTuning(
                 core: core,
                 performanceMode: performanceMode,
-                graphicsAPI: graphicsAPI,
                 screenMode: mode,
                 padSurfaceActive: padActive
             )
         }
     }
 
-    func start(rom: PhoneLibrary.ROM, library: PhoneLibrary, performanceMode: Int, graphicsAPI: Int, initialScreenMode: Int) {
+    func start(rom: PhoneLibrary.ROM, library: PhoneLibrary, performanceMode: Int, initialScreenMode: Int) {
         guard !launched, !closing else { return }
         error = nil
         starting = true
@@ -506,7 +488,7 @@ private final class WiiUSession: NSObject, ObservableObject {
 
                 padSurface.resized = { [weak self] in
                     guard let self, !self.closing, let core = self.core else { return }
-                    guard self.screenMode == 2, padSurface.window != nil else { return }
+                    guard padSurface.window != nil else { return }
                     let scale = max(1.0, Double(padSurface.contentScaleFactor))
                     let w = Int32(max(1, padSurface.bounds.width))
                     let h = Int32(max(1, padSurface.bounds.height))
@@ -532,9 +514,7 @@ private final class WiiUSession: NSObject, ObservableObject {
                     }
                     self.launched = true
                     core.registerSurface(tvSurface, width: width, height: height, scale: scale)
-                    if self.screenMode == 2 {
-                        self.registerPadSurfaceIfNeeded()
-                    }
+                    if self.screenMode != 0 { self.registerPadSurfaceIfNeeded() }
                     let mode = self.screenMode
                     let padActive = self.padSurfaceRegistered
                     core.queue.async { [weak self] in
@@ -545,7 +525,6 @@ private final class WiiUSession: NSObject, ObservableObject {
                             Self.applyPerformanceTuning(
                                 core: core,
                                 performanceMode: performanceMode,
-                                graphicsAPI: graphicsAPI,
                                 screenMode: mode,
                                 padSurfaceActive: padActive
                             )
@@ -675,27 +654,18 @@ private final class WiiUSession: NSObject, ObservableObject {
         let h = Int32(max(1, padView.bounds.height))
         core.registerPad(padView, width: w, height: h, scale: scale)
         padSurfaceRegistered = true
-        core.ensurePadLayer?()
+        core.setVisibleOutputs?(screenMode != 1, screenMode != 0)
+        if bootSucceeded { core.ensurePadLayer?() }
     }
 
     func applyScreenMode(_ mode: Int) {
         screenMode = mode
         guard let core, !closing else { return }
-        core.setSkipHiddenScreen?(false, false)
-        switch mode {
-        case 1: // Single screen: GamePad on main tvView
-            core.route(true, false)
-            core.setVisibleOutputs?(true, false)
-        case 2: // Dual screen: TV on tvView + GamePad on padView
-            core.route(false, false)
-            registerPadSurfaceIfNeeded()
-            let hasPad = padSurfaceRegistered || core.hasPadSurface?() == true
-            core.setVisibleOutputs?(true, hasPad)
-            if hasPad { core.ensurePadLayer?() }
-        default: // 0: Single screen: TV on main tvView
-            core.route(false, false)
-            core.setVisibleOutputs?(true, false)
-        }
+        core.setSkipHiddenScreen?(mode == 1, mode == 0)
+        core.route(false, false)
+        if mode != 0 { registerPadSurfaceIfNeeded() }
+        if padSurfaceRegistered, bootSucceeded { core.ensurePadLayer?() }
+        core.setVisibleOutputs?(mode != 1, mode != 0 && padSurfaceRegistered)
     }
 
     func cycleScreenMode() {
@@ -728,16 +698,14 @@ struct WiiUPlayer: View {
     @AppStorage("phone.player.padOpacity") private var padOpacity = 0.86
     @AppStorage(TouchPadHaptics.defaultsKey) private var hapticsEnabled = true
     @AppStorage("phone.player.wiiu.performanceMode") private var performanceMode = 0
-    @AppStorage("phone.player.wiiu.graphicsAPI") private var graphicsAPI = 2
     @AppStorage("phone.player.wiiu.screenMode") private var savedScreenMode = 0
     let rom: PhoneLibrary.ROM
     let library: PhoneLibrary
 
     private var pauseSubtitle: String {
-        let renderer = graphicsAPI == 2 ? "Metal" : "Vulkan"
         let cpu = session.jitActive ? "JIT 重编译" : "无 JIT 优化"
         let fps = session.currentFPS > 0 ? " · \(session.currentFPS) FPS" : ""
-        return "Wii U · Cemu (\(renderer) · \(cpu)\(fps))"
+        return "Wii U · Cemu (Metal · \(cpu)\(fps))"
     }
 
     var body: some View {
@@ -783,7 +751,7 @@ struct WiiUPlayer: View {
                             .padding(.bottom, 8)
                         }
 
-                        wiiUSurfaceView(wide: wide, rounded: !wide)
+                        wiiUSurfaceView(size: fullSize)
                             .frame(maxWidth: .infinity, maxHeight: wide ? .infinity : nil)
                             .padding(.horizontal, wide ? 0 : 10)
                             .padding(.bottom, wide ? 0 : 10)
@@ -925,23 +893,13 @@ struct WiiUPlayer: View {
                             .pickerStyle(.segmented)
                         }
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("性能模式（推荐极致流畅）")
+                            Text("性能模式（Metal 原生渲染 · 推荐极致流畅）")
                                 .font(.system(size: 12))
                                 .foregroundStyle(.white.opacity(0.68))
                             Picker("性能模式", selection: $performanceMode) {
                                 Text("极致流畅").tag(0)
                                 Text("均衡").tag(1)
                                 Text("高画质").tag(2)
-                            }
-                            .pickerStyle(.segmented)
-                        }
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("图形后端（下次启动生效）")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.white.opacity(0.68))
-                            Picker("图形后端", selection: $graphicsAPI) {
-                                Text("Metal 原生").tag(2)
-                                Text("Vulkan (MoltenVK)").tag(1)
                             }
                             .pickerStyle(.segmented)
                         }
@@ -976,15 +934,11 @@ struct WiiUPlayer: View {
                 rom: rom,
                 library: library,
                 performanceMode: performanceMode,
-                graphicsAPI: graphicsAPI,
                 initialScreenMode: savedScreenMode
             )
         }
         .onChange(of: performanceMode) { _, mode in
-            session.updatePerformanceTuning(performanceMode: mode, graphicsAPI: graphicsAPI)
-        }
-        .onChange(of: graphicsAPI) { _, api in
-            session.updatePerformanceTuning(performanceMode: performanceMode, graphicsAPI: api)
+            session.updatePerformanceTuning(performanceMode: mode)
         }
         .interactiveDismissDisabled()
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { _ in
@@ -1036,26 +990,16 @@ struct WiiUPlayer: View {
     }
 
     @ViewBuilder
-    private func wiiUSurfaceView(wide: Bool, rounded: Bool) -> some View {
+    private func wiiUSurfaceView(size: CGSize) -> some View {
+        let wide = size.width > size.height
+        let rounded = !wide
         let tvSurface = WiiUSurface(view: session.tvView)
-            .aspectRatio(16 / 9, contentMode: .fit)
             .clipShape(RoundedRectangle(cornerRadius: rounded ? 12 : 0, style: .continuous))
-            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                guard session.screenMode == 1, let core = session.core else { return }
-                let size = session.tvView.bounds.size
-                guard size.width > 0, size.height > 0 else { return }
-                let scale = max(1.0, Double(session.tvView.contentScaleFactor))
-                let x = min(size.width, max(0, value.location.x)) * scale
-                let y = min(size.height, max(0, value.location.y)) * scale
-                core.touch(x, y, true)
-            }.onEnded { _ in
-                if session.screenMode == 1 { session.core?.touch(0, 0, false) }
-            })
 
+        let padCorner: CGFloat = rounded ? 10 : 0
         let padSurface = WiiUSurface(view: session.padView)
-            .aspectRatio(16 / 9, contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.white.opacity(0.18), lineWidth: 0.75))
+            .clipShape(RoundedRectangle(cornerRadius: padCorner, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: padCorner, style: .continuous).stroke(Color.white.opacity(rounded ? 0.18 : 0), lineWidth: 0.75))
             .gesture(DragGesture(minimumDistance: 0).onChanged { value in
                 guard let core = session.core else { return }
                 let size = session.padView.bounds.size
@@ -1068,21 +1012,29 @@ struct WiiUPlayer: View {
                 session.core?.touch(0, 0, false)
             })
 
-        if session.screenMode == 2 {
-            if wide {
-                HStack(spacing: 6) {
-                    tvSurface
-                    padSurface
-                }
-            } else {
-                VStack(spacing: 6) {
-                    tvSurface
-                    padSurface
+        let dual = session.screenMode == 2
+        let ratio: CGFloat = 16.0 / 9.0
+        let aspect = wide ? size.width / max(1, size.height) : (dual ? ratio / 2 : ratio)
+        Color.clear
+            .aspectRatio(aspect, contentMode: .fit)
+            .overlay {
+                GeometryReader { geometry in
+                    let size = geometry.size
+                    let gap: CGFloat = dual && !wide ? 6 : 0
+                    let width = dual && wide ? (size.width - gap) / 2 : size.width
+                    let height = dual && !wide ? (size.height - gap) / 2 : size.height
+                    ZStack(alignment: .topLeading) {
+                        tvSurface
+                            .frame(width: width, height: height)
+                            .opacity(session.screenMode == 1 ? 0 : 1)
+                        padSurface
+                            .frame(width: width, height: height)
+                            .offset(x: dual && wide ? width + gap : 0, y: dual && !wide ? height + gap : 0)
+                            .opacity(session.screenMode == 0 ? 0 : 1)
+                            .allowsHitTesting(session.screenMode != 0)
+                    }
                 }
             }
-        } else {
-            tvSurface
-        }
     }
 
     private var leftWiiUControls: some View {

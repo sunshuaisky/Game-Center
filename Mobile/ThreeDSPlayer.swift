@@ -243,18 +243,10 @@ private final class ThreeDSSession: NSObject, ObservableObject {
         guard w > 1, h > 1 else { return }
         let isLandscape = w > h
         if isLandscape {
-            // 3DS Landscape: large 5:3 top screen on left, 4:3 bottom touch screen on right.
-            let gap = round(min(w, h) * 0.015)
-            let topMaxW = (w - gap) * 0.68
-            let topH = min(h, topMaxW * (240.0 / 400.0))
-            let topW = topH * (400.0 / 240.0)
-            let botMaxW = w - topW - gap
-            let botW = min(botMaxW, h * (320.0 / 240.0))
-            let botH = botW * (240.0 / 320.0)
-            let totalW = topW + gap + botW
-            let originX = (w - totalW) * 0.5
-            topRectPoints = CGRect(x: originX, y: (h - topH) * 0.5, width: topW, height: topH)
-            bottomRectPoints = CGRect(x: originX + topW + gap, y: (h - botH) * 0.5, width: botW, height: botH)
+            // Share the full height and scale both screens equally along each axis.
+            let topWidth = (w * 400 / (400 + 320)).rounded()
+            topRectPoints = CGRect(x: 0, y: 0, width: topWidth, height: h)
+            bottomRectPoints = CGRect(x: topWidth, y: 0, width: w - topWidth, height: h)
         } else {
             // 3DS Portrait: 5:3 top screen stacked cleanly above 4:3 bottom touch screen.
             let gap = round(h * 0.012)

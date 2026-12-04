@@ -1,0 +1,341 @@
+--- a/external/CMakeLists.txt
++++ b/external/CMakeLists.txt
+@@ -143,6 +143,12 @@
+ set(DYNARMIC_TESTS OFF CACHE BOOL "")
+ set(DYNARMIC_NO_BUNDLED_FMT ON CACHE BOOL "")
+ set(DYNARMIC_FRONTENDS "A32" CACHE STRING "")
++set(UNICORN_ARCH arm CACHE STRING "" FORCE)
++set(UNICORN_TCG_INTERPRETER ON CACHE BOOL "" FORCE)
++set(UNICORN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
++set(UNICORN_INSTALL OFF CACHE BOOL "" FORCE)
++add_subdirectory(unicorn EXCLUDE_FROM_ALL)
++
+ add_subdirectory(dynarmic)
+ 
+ 	if(IOS)
+--- a/vita3k/cpu/CMakeLists.txt
++++ b/vita3k/cpu/CMakeLists.txt
+@@ -10,6 +10,7 @@
+ src/disasm.cpp
+ src/cpu.cpp
+ src/dynarmic_cpu.cpp
++src/unicorn_cpu.cpp
+ )
+ 
+ add_library(
+@@ -22,7 +23,7 @@
+ 
+ target_include_directories(cpu PUBLIC include)
+ target_link_libraries(cpu PUBLIC mem util)
+-target_link_libraries(cpu PRIVATE dynarmic capstone merry::mcl)
++target_link_libraries(cpu PRIVATE unicorn dynarmic capstone merry::mcl)
+ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+ target_link_libraries(cpu PRIVATE ios)
+ endif()
+--- a/vita3k/cpu/src/cpu.cpp
++++ b/vita3k/cpu/src/cpu.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include <cpu/disasm/functions.h>
+ #include <cpu/functions.h>
++#include <cpu/impl/unicorn_cpu.h>
+ #include <cpu/impl/dynarmic_cpu.h>
+ #include <cpu/impl/interface.h>
+ #include <cpu/state.h>
+@@ -26,6 +27,12 @@
+ #include <memory>
+ #include <string>
+ 
++static std::atomic<bool> use_interpreter{false};
++
++extern "C" __attribute__((visibility("default"))) void vita3k_ios_set_interpreter(bool enabled) {
++    use_interpreter.store(enabled);
++}
++
+ static void delete_cpu_state(CPUState *state) {
+     delete state;
+ }
+@@ -38,7 +45,7 @@
+     return state.thread_id;
+ }
+ 
+-CPUStatePtr init_cpu(bool cpu_opt, SceUID thread_id, std::size_t processor_id, MemState &mem, int cpu_jit_cache_mib, int cpu_jit_arena_mib) {
++CPUStatePtr init_cpu(bool cpu_opt, SceUID thread_id, std::size_t processor_id, MemState &mem, int cpu_jit_cache_mib, int cpu_jit_arena_mib, uint32_t halt_pc) {
+     CPUStatePtr state(new CPUState(), delete_cpu_state);
+     state->mem = &mem;
+     state->thread_id = thread_id;
+@@ -49,7 +56,12 @@
+         return CPUStatePtr();
+     }
+ 
+-    state->cpu = std::make_unique<DynarmicCPU>(state.get(), processor_id, cpu_opt);
++    state->halt_instruction_pc = halt_pc;
++    if (use_interpreter.load()) {
++        state->cpu = std::make_unique<UnicornCPU>(state.get(), processor_id);
++    } else {
++        state->cpu = std::make_unique<DynarmicCPU>(state.get(), processor_id, cpu_opt);
++    }
+ 
+     return state;
+ }
+--- a/vita3k/cpu/include/cpu/functions.h
++++ b/vita3k/cpu/include/cpu/functions.h
+@@ -27,7 +27,7 @@
+ 
+ struct MemState;
+ 
+-CPUStatePtr init_cpu(bool cpu_opt, SceUID thread_id, std::size_t processor_id, MemState &mem, int cpu_jit_cache_mib = 16, int cpu_jit_arena_mib = jit_config::default_arena_mib);
++CPUStatePtr init_cpu(bool cpu_opt, SceUID thread_id, std::size_t processor_id, MemState &mem, int cpu_jit_cache_mib = 16, int cpu_jit_arena_mib = jit_config::default_arena_mib, uint32_t halt_pc = 0);
+ int run(CPUState &state);
+ int step(CPUState &state);
+ void stop(CPUState &state);
+--- a/vita3k/cpu/include/cpu/state.h
++++ b/vita3k/cpu/include/cpu/state.h
+@@ -27,6 +27,7 @@
+ struct CPUState {
+     CPUState() = default;
+ 
++    uint32_t halt_instruction_pc = 0;
+     SceUID thread_id = 0;
+     MemState *mem = nullptr;
+     DisasmState disasm;
+--- a/vita3k/kernel/src/thread.cpp
++++ b/vita3k/kernel/src/thread.cpp
+@@ -72,7 +72,7 @@
+     start_tick = rtc_get_ticks(kernel.base_tick.tick);
+     last_vblank_waited = 0;
+ 
+-    cpu = init_cpu(kernel.cpu_opt, id, static_cast<std::size_t>(core_num), mem, kernel.cpu_jit_cache_mib, kernel.cpu_jit_arena_mib);
++    cpu = init_cpu(kernel.cpu_opt, id, static_cast<std::size_t>(core_num), mem, kernel.cpu_jit_cache_mib, kernel.cpu_jit_arena_mib, kernel.halt_instruction_pc);
+     if (!cpu) {
+         return SCE_KERNEL_ERROR_ERROR;
+     }
+--- a/external/unicorn/uc.c
++++ b/external/unicorn/uc.c
+@@ -1261,6 +1261,11 @@
+         enable_emu_timer(uc, timeout * 1000); // microseconds -> nanoseconds
+     }
+ 
++    // Clear any prior WFI/EXCP_HLT halt flag so subsequent runs on the same
++    // thread (e.g. after returning from a Vita3K callback) do not stay halted.
++    if (uc->cpu) {
++        uc->cpu->halted = 0;
++    }
+     uc->vm_start(uc);
+ 
+     uc->nested_level--;
+--- a/vita3k/cpu/src/unicorn_cpu.cpp
++++ b/vita3k/cpu/src/unicorn_cpu.cpp
+@@ -36,6 +36,9 @@
+             LOG_TRACE("Returning, r0: {}", log_hex(read_reg(state, 0)));
+ }
+ 
++extern "C" void uc_arm_clear_exclusive(uc_engine *);
++extern "C" uc_err uc_embedder_set_parallel_cpus(uc_engine *, bool);
++
+ void UnicornCPU::code_hook(uc_engine *uc, uint64_t address, uint32_t size, void *user_data) {
+     UnicornCPU &state = *static_cast<UnicornCPU *>(user_data);
+     std::string disassembly = disassemble(*state.parent, address);
+@@ -91,18 +94,21 @@
+     uint32_t pc = state.get_pc();
+     state.is_inside_intr_hook = true;
+     if (intno == INT_SVC) {
+-        assert(!state.is_thumb_mode());
+-        const Address svc_address = pc - 4;
+-        uint32_t svc_instruction = 0;
+-        const auto err = uc_mem_read(uc, svc_address, &svc_instruction, sizeof(svc_instruction));
+-        assert(err == UC_ERR_OK);
+-        const uint32_t svc = state.is_thumb_mode() ? (svc_instruction & 0xff0000) >> 16 : svc_instruction & 0xffffff;
++        const bool thumb = state.is_thumb_mode();
++        const size_t size = thumb ? 2 : 4;
++        uint32_t instruction = 0;
++        const uc_err err = uc_mem_read(uc, pc - size, &instruction, size);
++        assert(err == UC_ERR_OK);
++        const uint32_t svc = instruction & (thumb ? 0xffu : 0xffffffu);
+         state.parent->svc_called = true;
+         state.parent->svc = svc;
+         state.stop();
+     } else if (intno == INT_BKPT) {
+         state.stop();
+         state.did_break = true;
++    } else {
++        LOG_ERROR("Unicorn unexpected interrupt {} at pc=0x{:08x}", intno, pc);
++        state.stop();
+     }
+     state.is_inside_intr_hook = false;
+ }
+@@ -134,8 +140,8 @@
+         LOG_WARN("Executing: {}", disassemble(*parent, pc, nullptr));
+ }
+ 
+-UnicornCPU::UnicornCPU(CPUState *state)
+-    : parent(state) {
++UnicornCPU::UnicornCPU(CPUState *state, std::size_t processor_id)
++    : parent(state), core_id(processor_id) {
+     uc_engine *temp_uc = nullptr;
+     uc_err err = uc_open(UC_ARCH_ARM, UC_MODE_ARM, &temp_uc);
+     assert(err == UC_ERR_OK);
+@@ -146,6 +152,10 @@
+     err = uc_ctl_set_cpu_model(uc.get(), UC_CPU_ARM_CORTEX_A9);
+     assert(err == UC_ERR_OK);
+ 
++    // Cap per-thread TCI translation buffer to 8 MiB (default is 1 GiB on 64-bit)
++    // so multi-threaded PS Vita games do not exhaust iOS virtual address space.
++    uc_ctl_set_tcg_buffer_size(uc.get(), static_cast<uint32_t>(8 * 1024 * 1024));
++
+     uc_hook hh = 0;
+ 
+     err = uc_hook_add(uc.get(), &hh, UC_HOOK_INTR, reinterpret_cast<void *>(&intr_hook), this, 1, 0);
+@@ -157,6 +167,9 @@
+                          &state->mem->memory[state->mem->host_page_size]);
+     assert(err == UC_ERR_OK);
+ 
++    // Each guest thread runs its own engine over the same guest memory.
++    err = uc_embedder_set_parallel_cpus(uc.get(), true);
++    assert(err == UC_ERR_OK);
+     enable_vfp_fpu(uc.get());
+ }
+ 
+@@ -188,7 +201,8 @@
+         pc |= 1;
+     }
+ 
+-    uc_err err = uc_emu_start(uc.get(), pc, 0, 0, 0);
++    const uint64_t halt_until = parent->halt_instruction_pc ? (parent->halt_instruction_pc & ~1u) : 0;
++    uc_err err = uc_emu_start(uc.get(), pc, halt_until, 0, 0);
+     if (err != UC_ERR_OK) {
+         log_error_details(err);
+         return -1;
+@@ -215,7 +229,8 @@
+         pc |= 1;
+     }
+ 
+-    uc_err err = uc_emu_start(uc.get(), pc, 0, 0, 1);
++    const uint64_t halt_until = parent->halt_instruction_pc ? (parent->halt_instruction_pc & ~1u) : 0;
++    uc_err err = uc_emu_start(uc.get(), pc, halt_until, 0, 1);
+ 
+     if (err != UC_ERR_OK) {
+         log_error_details(err);
+@@ -235,16 +250,21 @@
+     assert(err == UC_ERR_OK);
+ }
+ 
++static int arm_register(uint8_t idx) {
++    static constexpr int special[] = {UC_ARM_REG_SP, UC_ARM_REG_LR, UC_ARM_REG_PC};
++    return idx < 13 ? UC_ARM_REG_R0 + idx : special[idx - 13];
++}
++
+ uint32_t UnicornCPU::get_reg(uint8_t idx) {
+     uint32_t value = 0;
+-    const uc_err err = uc_reg_read(uc.get(), UC_ARM_REG_R0 + static_cast<int>(idx), &value);
++    const uc_err err = uc_reg_read(uc.get(), arm_register(idx), &value);
+     assert(err == UC_ERR_OK);
+ 
+     return value;
+ }
+ 
+ void UnicornCPU::set_reg(uint8_t idx, uint32_t val) {
+-    const uc_err err = uc_reg_write(uc.get(), UC_ARM_REG_R0 + static_cast<int>(idx), &val);
++    const uc_err err = uc_reg_write(uc.get(), arm_register(idx), &val);
+     assert(err == UC_ERR_OK);
+ }
+ 
+@@ -362,6 +382,8 @@
+     }
+     ctx.cpu_registers[13] = get_sp();
+     ctx.cpu_registers[14] = get_lr();
++    ctx.cpsr = get_cpsr();
++    ctx.fpscr = get_fpscr();
+     ctx.set_pc(is_thumb_mode() ? get_pc() | 1 : get_pc());
+ 
+     for (size_t i = 0; i < ctx.fpu_registers.size(); i++) {
+@@ -375,16 +397,22 @@
+     return ctx;
+ }
+ 
++void UnicornCPU::clear_exclusive() {
++    uc_arm_clear_exclusive(uc.get());
++}
++
+ void UnicornCPU::load_context(const CPUContext &ctx) {
++    clear_exclusive();
+     for (size_t i = 0; i < ctx.fpu_registers.size(); i++) {
+         set_float_reg(i, ctx.fpu_registers[i]);
+     }
+ 
+     // Unicorn doesn't like tweaking cpsr
+-    // set_cpsr(ctx.cpsr);
+-    // set_fpscr(ctx.fpscr);
+-
+-    for (size_t i = 0; i < 16; i++) {
++    const uint32_t preserve = ctx.cpsr ? 0x1fu : 0x1ffu;
++    set_cpsr((get_cpsr() & preserve) | (ctx.cpsr & ~preserve));
++    set_fpscr(ctx.fpscr);
++
++    for (size_t i = 0; i < 13; i++) {
+         set_reg(i, ctx.cpu_registers[i]);
+     }
+     set_sp(ctx.get_sp());
+--- a/vita3k/cpu/include/cpu/impl/unicorn_cpu.h
++++ b/vita3k/cpu/include/cpu/impl/unicorn_cpu.h
+@@ -34,6 +34,7 @@
+     UnicornPtr uc;
+ 
+     CPUState *parent;
++    std::size_t core_id;
+ 
+     Address ep;
+     uc_hook memory_read_hook_handle = 0;
+@@ -57,7 +58,8 @@
+     void log_memory_access(uc_engine *uc, const char *type, Address address, int size, int64_t value, MemState &mem, CPUState &cpu, Address offset);
+ 
+ public:
+-    UnicornCPU(CPUState *state);
++    UnicornCPU(CPUState *state, std::size_t processor_id);
++    std::size_t processor_id() const override { return core_id; }
+ 
+     int execute_instructions_no_check(int num);
+ 
+@@ -103,5 +105,5 @@
+     bool get_log_code() override;
+     bool get_log_mem() override;
+     
+-    void clear_exclusive() override {};
++    void clear_exclusive() override;
+ };
+--- a/external/unicorn/qemu/configure
++++ b/external/unicorn/qemu/configure
+@@ -1879,11 +1879,11 @@
+ {
+   uint64_t x = 0, y = 0;
+ #ifdef __ATOMIC_RELAXED
+-  y = __atomic_load_8(&x, 0);
+-  __atomic_store_8(&x, y, 0);
+-  __atomic_compare_exchange_8(&x, &y, x, 0, 0, 0);
+-  __atomic_exchange_8(&x, y, 0);
+-  __atomic_fetch_add_8(&x, y, 0);
++  y = __atomic_load_n(&x, 0);
++  __atomic_store_n(&x, y, 0);
++  __atomic_compare_exchange_n(&x, &y, x, 0, 0, 0);
++  __atomic_exchange_n(&x, y, 0);
++  __atomic_fetch_add(&x, y, 0);
+ #else
+   typedef char is_host64[sizeof(void *) >= sizeof(uint64_t) ? 1 : -1];
+   __sync_lock_test_and_set(&x, y);
+--- a/external/unicorn/qemu/target/arm/unicorn_arm.c
++++ b/external/unicorn/qemu/target/arm/unicorn_arm.c
+@@ -770,6 +770,14 @@
+     return UC_ERR_OK;
+ }
+ 
++// Discard the guest thread's LDREX reservation on an exception or context switch.
++DEFAULT_VISIBILITY
++void uc_arm_clear_exclusive(struct uc_struct *uc)
++{
++    CPUARMState *env = uc->cpu->env_ptr;
++    env->exclusive_addr = (uint64_t)-1;
++}
++
+ DEFAULT_VISIBILITY
+ void uc_init(struct uc_struct *uc)
+ {

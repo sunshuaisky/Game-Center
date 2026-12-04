@@ -62,12 +62,12 @@ enum IOSCoreCatalog {
                      extensions: extensions, module: core.moduleName, source: core.sourceURL,
                      runtimeNote: [
                         .threeDS: "Azahar（Manic EMU Libretro Vulkan 硬件渲染 + ARM 快速解释器 FastInterp 无 JIT 加速），支持暂停菜单切换流畅/均衡/画质与双屏布局。",
-                        .psp: "PPSSPP 使用软件渲染，无 JIT 时使用 IR 解释器。",
-                        .psv: "Vita3K / Veeb 原生 Vulkan(MoltenVK) 核心 + Zeta 风格流畅预设（异步管线、禁用表面同步、着色器缓存），支持 VPK/ZIP/PKG/文件夹与前/后触控；需配合 JIT（如 StikDebug）运行。",
+                        .psp: "PPSSPP（Vulkan/MoltenVK 硬件渲染 + IR 解释器/自动 JIT），支持暂停菜单切换流畅/均衡/高画质。",
+                        .psv: "Vita3K / Veeb 原生 Vulkan(MoltenVK) 核心，支持 JIT 与无 JIT 解释器自动回退、VPK/ZIP/PKG/文件夹与前/后触控。",
                         .ps1: "软件渲染与解释执行，标准 BIOS 已随应用内置。",
                         .wii: "Vulkan 硬件渲染与缓存解释器，性能取决于设备和游戏。",
                         .ps2: "Metal 硬件渲染 + Zeta 风格无 JIT 降频/跳帧/MTVU 加速，支持暂停菜单切换流畅/均衡/画质。",
-                        .wiiu: "Cemu / MuffinEMU 原生 Metal 渲染（支持 MoltenVK 切换），内置多核/异步着色器/跳过隐藏屏/自动时基流畅优化，无 JIT 自动回退解释器，支持暂停菜单实时调优与 GamePad 副屏切换。"
+                        .wiiu: "Cemu / MuffinEMU 原生 Metal 渲染（已修复黑帧闪烁），无 JIT 自动回退解释器，支持暂停菜单性能调优与 TV/GamePad/双屏切换。"
                      ][core.platform],
                      runtime: [.wiiu: "cemu", .psv: "vita3k"][core.platform])
     }

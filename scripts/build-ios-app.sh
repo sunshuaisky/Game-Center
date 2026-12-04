@@ -48,7 +48,7 @@ nx_app="$nx_root/frontend-ios/Shell/App"
 cp "$nx_root/LICENSE" "$app/NX2Apple-LICENSE"
 cp "$nx_root/NOTICE" "$app/NX2Apple-NOTICE"
 cp "$root/Mobile/NXShellLibrary.h" "$work/DmShell-Swift.h"
-cat "$root/Mobile/RetroCore.h" "$nx_app/ShellEngine.h" "$root/Mobile/S2ArmRuntime.h" "$root/Mobile/ThreeDSBridge.h" > "$work/GameCenter-Bridging.h"
+cat "$root/Mobile/RetroCore.h" "$nx_app/ShellEngine.h" "$root/Mobile/S2ArmRuntime.h" "$root/Mobile/ThreeDSBridge.h" "$root/Mobile/VitaArchive.h" > "$work/GameCenter-Bridging.h"
 printf 'GC_MOBILE_STAGE\t3\t正在编译游戏库和运行宿主\n'
 xcrun --sdk "$sdk" clang -target "$target" -isysroot "$sdk_path" -O2 \
   -Wall -Wextra -I "$root/Mobile" -c "$root/Mobile/RetroVulkanHost.c" -o "$work/RetroVulkanHost.o"
@@ -100,7 +100,7 @@ xcrun --sdk "$sdk" clang -target "$target" -isysroot "$sdk_path" -fobjc-arc -O2 
 xcrun --sdk "$sdk" swiftc -target "$target" -sdk "$sdk_path" -O -parse-as-library "${swift_flags[@]}" \
   -import-objc-header "$work/GameCenter-Bridging.h" \
   "$root/Sources/GameCenter/GameMetadataPlatform.swift" "$root/Sources/GameCenter/GameTitleMatcher.swift" "$root/Sources/GameCenter/MetadataRefreshPolicy.swift" "$root/Sources/GameCenter/GameMetadataService.swift" "$root/Sources/GameCenterSaveSupport/GameSaveLayout.swift" "$root/Sources/GameCenter/MobileLibraryFormat.swift" "$root/Sources/GameCenter/CloudSaveSyncView.swift" "$root/Sources/GameCenter/CloudSaveDirectorySync.swift" "$root/Sources/GameCenter/CloudSaveLocation.swift" "$root"/Mobile/*.swift "$work/RetroCore.o" "$work/RetroVulkanHost.o" "$work/NXShellMain.o" "$work/S2ArmRuntime.o" "$work/ThreeDSBridge.o" \
-  -o "$binary"
+  -larchive -o "$binary"
 
 printf 'GC_MOBILE_STAGE\t4\t正在准备 iOS 模拟器核心，首次生成需要下载\n'
 if [[ "$sdk" == iphoneos ]]; then

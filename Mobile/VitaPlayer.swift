@@ -34,6 +34,8 @@ private final class Vita3KBridge: @unchecked Sendable {
     private static var sessionInitialized = false
 
     let csDebugged: IntVoid
+    typealias SetInterpreter = @convention(c) (Bool) -> Void
+    let setInterpreter: SetInterpreter?
     let jitPrepare: IntVoid
     let jitValidateAlive: IntVoid
     let jitReport: CStrVoid?
@@ -110,6 +112,7 @@ private final class Vita3KBridge: @unchecked Sendable {
         }
         do {
             csDebugged = try sym("vita3k_ios_cs_debugged", as: IntVoid.self)
+            setInterpreter = optSym("vita3k_ios_set_interpreter", as: SetInterpreter.self)
             jitPrepare = try sym("vita3k_ios_jit_prepare", as: IntVoid.self)
             jitValidateAlive = try sym("vita3k_ios_jit_validate_alive", as: IntVoid.self)
             jitReport = optSym("vita3k_ios_jit_report", as: CStrVoid.self)
@@ -268,6 +271,7 @@ final class VitaMetalSurfaceView: UIView {
         isMultipleTouchEnabled = true
         metalLayer.isOpaque = true
         metalLayer.framebufferOnly = false
+        metalLayer.maximumDrawableCount = 3
         metalLayer.presentsWithTransaction = false
         metalLayer.backgroundColor = UIColor.black.cgColor
     }
@@ -367,7 +371,9 @@ private final class VitaSession: NSObject, ObservableObject {
     @Published var starting = true
     @Published var stopping = false
     @Published var rearTouch = false
+    @Published var usingInterpreter = false
     @Published var jitReady = false
+    @Published var stallHint: String?
     @Published var currentFPS = 0
     @Published var activeTitleID: String?
     @Published var firmwareInstalled = false
@@ -381,6 +387,7 @@ private final class VitaSession: NSObject, ObservableObject {
     private var pollTicks = 0
     private var lastFrameCount: UInt64 = 0
     private var lastFrameSample = CFAbsoluteTimeGetCurrent()
+    private var lastFrameProgress = CFAbsoluteTimeGetCurrent()
 
     private var buttonsMask: UInt32 = 0
     private var buttonsExtMask: UInt32 = 0
@@ -440,19 +447,18 @@ private final class VitaSession: NSObject, ObservableObject {
 
     func applyZetaPreset(titleID: String, performanceMode: Int, resolutionScale: Double) {
         guard let bridge, !titleID.isEmpty else { return }
-        // Zeta-inspired speed tuning for Vita3K:
-        // 0 = 极致流畅 (async pipeline, disable surface sync, FPS hack, shader/texture cache, 0.75x~1x)
-        // 1 = 均衡 (async pipeline, disable surface sync, standard accuracy, 1x)
-        // 2 = 高画质 (high accuracy, surface sync on, 1.5x~2x, 4x AF)
-        let res = resolutionScale > 0 ? resolutionScale : (performanceMode == 0 ? 1.0 : (performanceMode == 1 ? 1.0 : 1.5))
+        // Match Veeb's safe iOS defaults: keep disable_surface_sync OFF and fps_hack OFF
+        // (forcing fps_hack=1 or disable_surface_sync=1 breaks SceDisplay vblank/GXM sync
+        // and causes opening sequences to freeze while audio continues playing).
+        let res = resolutionScale > 0 ? resolutionScale : (performanceMode == 2 ? 1.5 : 1.0)
         let settings: [(String, String)] = [
             ("cpu_opt", "1"),
             ("high_accuracy", performanceMode == 2 ? "1" : "0"),
-            ("disable_surface_sync", performanceMode == 2 ? "0" : "1"),
+            ("disable_surface_sync", "0"),
             ("async_pipeline_compilation", "1"),
             ("shader_cache", "1"),
             ("texture_cache", "1"),
-            ("fps_hack", performanceMode == 0 ? "1" : "0"),
+            ("fps_hack", "0"),
             ("resolution_multiplier", String(format: "%.2g", res)),
             ("anisotropic_filtering", performanceMode == 0 ? "1" : (performanceMode == 1 ? "2" : "4")),
             ("log_level", "3")
@@ -483,7 +489,7 @@ private final class VitaSession: NSObject, ObservableObject {
             self.baseURL = base
             // Must be called on the main thread (initializes SDL audio subsystem).
             try bridge.ensureSessionInitialized(basePath: base.path)
-            self.firmwareInstalled = (bridge.sessionFirmwareMask() & 0b111) != 0
+            self.firmwareInstalled = (bridge.sessionFirmwareMask() & 0b010) != 0
 
             try AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
             try AVAudioSession.sharedInstance().setActive(true)
@@ -525,7 +531,13 @@ private final class VitaSession: NSObject, ObservableObject {
         let romURL = rom.url
         let romKey = rom.url.lastPathComponent
         let installResult: Result<String, Error> = await Task.detached(priority: .userInitiated) {
-            Self.resolveOrInstallTitleID(bridge: bridge, romURL: romURL, romKey: romKey)
+            Self.resolveOrInstallTitleID(bridge: bridge, romURL: romURL, romKey: romKey).flatMap { id in
+                Result {
+                    let app = library.documents.appendingPathComponent("Vita3K/vita/ux0/app")
+                    try Self.installBundledUpdate(rom: romURL, titleID: id, app: app)
+                    return id
+                }
+            }
         }.value
 
         guard !closing else { return }
@@ -555,6 +567,7 @@ private final class VitaSession: NSObject, ObservableObject {
             if bridge.jitValidateAlive() == 0 {
                 return (true, true, "")
             }
+            if bridge.setInterpreter != nil, bridge.csDebugged() != 1 { return (false, false, "") }
             for _ in 0..<6 {
                 if bridge.csDebugged() == 1 { break }
                 try? await Task.sleep(for: .milliseconds(500))
@@ -575,7 +588,8 @@ private final class VitaSession: NSObject, ObservableObject {
 
         guard !closing else { return }
         jitReady = jitResult.ready
-        if !jitResult.ready {
+        usingInterpreter = !jitReady && bridge.setInterpreter != nil
+        if !jitReady && !usingInterpreter {
             starting = false
             jitRequiredError = true
             let fwState = firmwareInstalled ? "已安装" : "未检测到（建议导入 PSVUPDAT.PUP）"
@@ -625,8 +639,13 @@ private final class VitaSession: NSObject, ObservableObject {
         let width = max(Int32(960), w)
         let height = max(Int32(544), h)
 
+        bridge.sessionSetBackground(0)
+        bridge.setInterpreter?(usingInterpreter)
         bridge.setLayer(surfaceView.layerPointer)
         bridge.setSize(width, height)
+        lastFrameCount = bridge.sessionFrameCount()
+        lastFrameSample = CFAbsoluteTimeGetCurrent()
+        lastFrameProgress = lastFrameSample
         launched = true
 
         let rc = titleID.withCString { id in
@@ -663,6 +682,91 @@ private final class VitaSession: NSObject, ObservableObject {
             current = subdirs[0]
         }
         return nil
+    }
+
+    // The iOS core installs just the base directory from multi-content Mai ZIPs.
+    // Apply a matching, newer game update to an APFS clone, then publish the whole title.
+    private nonisolated static func installBundledUpdate(rom: URL, titleID: String, app: URL) throws {
+        guard titleID == extractTitleID(from: titleID), rom.pathExtension.lowercased() == "zip",
+              let archive = archive_read_new() else { return }
+        defer { archive_read_free(archive) }
+        guard archive_read_support_format_zip_seekable(archive) == 0,
+              archive_read_open_filename(archive, rom.path, 65536) == 0 else { return }
+
+        let fm = FileManager.default
+        let installed = app.appendingPathComponent(titleID)
+        let work = app.deletingLastPathComponent().appendingPathComponent("gc-update-" + UUID().uuidString)
+        let infoPath = "sce_sys/param.sfo"
+        let patchFolder = Substring(titleID + "_patch")
+        var entry: OpaquePointer?
+        func nextPath(in reader: OpaquePointer) throws -> [Substring]? {
+            while true {
+                let result = archive_read_next_header(reader, &entry)
+                if result == 1 { return nil }  // ARCHIVE_EOF
+                guard result >= -20, let entry else { throw Vita3KBridge.Failure("无法读取 PS Vita 更新包。") }
+                guard archive_entry_filetype(entry) == S_IFREG, let raw = archive_entry_pathname(entry) else { continue }
+                let parts = String(cString: raw).split(separator: "/")
+                guard !parts.contains("__MACOSX"), let index = parts.lastIndex(of: patchFolder) else { continue }
+                let path = Array(parts.suffix(from: index + 1))
+                if !path.isEmpty && path.allSatisfy({ $0 != "." && $0 != ".." }) { return path }
+            }
+        }
+
+        // Read the update metadata first so subsequent launches only scan the ZIP index.
+        var patchInfo: Data?
+        while let path = try nextPath(in: archive) {
+            guard path.joined(separator: "/") == infoPath else { continue }
+            var data = Data()
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let count = chunk.withUnsafeMutableBytes { archive_read_data(archive, $0.baseAddress, $0.count) }
+                guard count >= 0, data.count + count <= 1_048_576 else {
+                    throw Vita3KBridge.Failure("PS Vita 更新信息无效。")
+                }
+                if count == 0 { break }
+                data.append(contentsOf: chunk.prefix(count))
+            }
+            patchInfo = data
+            break
+        }
+        guard let patchInfo else { return }
+        try fm.createDirectory(at: work, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: work) }
+        let metadata = work.appendingPathComponent("param.sfo")
+        try patchInfo.write(to: metadata)
+        let current = installed.appendingPathComponent(infoPath)
+        guard MobileLibraryFormat.sfoString("TITLE_ID", at: metadata) == titleID,
+              MobileLibraryFormat.sfoString("CATEGORY", at: metadata) == "gp",
+              let version = MobileLibraryFormat.sfoString("APP_VER", at: metadata),
+              let previous = MobileLibraryFormat.sfoString("APP_VER", at: current),
+              version.compare(previous, options: .numeric) == .orderedDescending else { return }
+
+        let updated = work.appendingPathComponent(titleID)
+        guard clonefile(installed.path, updated.path, 0) == 0 else {
+            throw Vita3KBridge.Failure("无法为 PS Vita 更新创建游戏副本，请检查可用空间。")
+        }
+        guard let reader = archive_read_new() else { throw Vita3KBridge.Failure("无法读取 PS Vita 更新包。") }
+        defer { archive_read_free(reader) }
+        guard archive_read_support_format_zip_seekable(reader) == 0,
+              archive_read_open_filename(reader, rom.path, 65536) == 0 else { throw Vita3KBridge.Failure("无法重新打开 PS Vita 更新包。") }
+        let root = updated.resolvingSymlinksInPath().path + "/"
+        while let path = try nextPath(in: reader) {
+            let file = updated.appendingPathComponent(path.joined(separator: "/"))
+            guard file.resolvingSymlinksInPath().path.hasPrefix(root) else { throw Vita3KBridge.Failure("PS Vita 更新路径无效。") }
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: file.path) { try fm.removeItem(at: file) }
+            let fd = Darwin.open(file.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+            guard fd >= 0 else { throw POSIXError(.EIO) }
+            let extracted = archive_read_data_into_fd(reader, fd)
+            let closed = Darwin.close(fd)
+            guard extracted == 0, closed == 0 else { throw Vita3KBridge.Failure("PS Vita 更新文件写入失败。") }
+        }
+        guard try Data(contentsOf: updated.appendingPathComponent(infoPath)) == patchInfo else {
+            throw Vita3KBridge.Failure("PS Vita 更新信息不一致。")
+        }
+        guard renameatx_np(AT_FDCWD, installed.path, AT_FDCWD, updated.path, UInt32(RENAME_SWAP)) == 0 else {
+            throw Vita3KBridge.Failure("无法完成 PS Vita 游戏更新。")
+        }
     }
 
     private nonisolated static func resolveOrInstallTitleID(
@@ -778,9 +882,12 @@ private final class VitaSession: NSObject, ObservableObject {
     private func recentVitaLogTail() -> String {
         guard let baseURL else { return "" }
         let logURL = baseURL.appendingPathComponent("logs/vita3k.log")
-        guard let text = try? String(contentsOf: logURL, encoding: .utf8) else { return "" }
-        let tail = text.split(separator: "\n").suffix(8).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        return tail
+        guard let file = try? FileHandle(forReadingFrom: logURL) else { return "" }
+        defer { try? file.close() }
+        guard let end = try? file.seekToEnd() else { return "" }
+        try? file.seek(toOffset: end - min(end, 16384))
+        guard let bytes = try? file.read(upToCount: 16384) else { return "" }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     private func pollSessionStatus() {
@@ -791,6 +898,10 @@ private final class VitaSession: NSObject, ObservableObject {
             if starting { starting = false }
             let now = CFAbsoluteTimeGetCurrent()
             let count = bridge.sessionFrameCount()
+            if count > lastFrameCount {
+                lastFrameProgress = now
+                if stallHint != nil { stallHint = nil }
+            }
             let dt = now - lastFrameSample
             if dt >= 0.8 {
                 let delta = count >= lastFrameCount ? (count - lastFrameCount) : 0
@@ -798,9 +909,20 @@ private final class VitaSession: NSObject, ObservableObject {
                 lastFrameCount = count
                 lastFrameSample = now
             }
+            if now - lastFrameProgress > 15, pollTicks % 12 == 0 {
+                let lines = recentVitaLogTail().split(separator: "\n").suffix(12)
+                let paths = lines.compactMap { line -> String? in
+                    guard line.contains("Missing file at"), let start = line.range(of: "target path: app0:"),
+                          let end = line[start.upperBound...].firstIndex(of: ")") else { return nil }
+                    return String(line[start.upperBound..<end])
+                }
+                if let path = paths.last, paths.filter({ $0 == path }).count >= 3 {
+                    stallHint = "游戏正在等待资源 " + path
+                }
+            }
             // Match Veeb: probe JIT grant every ~12s (30 ticks * 0.4s) so an
             // expired StikDebug grant surfaces cleanly instead of crashing.
-            if pollTicks % 30 == 0, bridge.jitValidateAlive() != 0 {
+            if jitReady, pollTicks % 30 == 0, bridge.jitValidateAlive() != 0 {
                 jitReady = false
                 jitRequiredError = true
                 setBackground(true)
@@ -831,7 +953,7 @@ private final class VitaSession: NSObject, ObservableObject {
         }
         defer { try? FileManager.default.removeItem(at: staged) }
         let (rc, report) = bridge.install(stagedPath: staged.path, replaceExisting: true)
-        firmwareInstalled = (bridge.sessionFirmwareMask() & 0b111) != 0
+        firmwareInstalled = (bridge.sessionFirmwareMask() & 0b010) != 0
         if rc == 0 {
             return "固件已安装成功！重新启动游戏即可生效。"
         }
@@ -939,8 +1061,8 @@ struct VitaPlayer: View {
 
     private var pauseSubtitle: String {
         let fps = session.currentFPS > 0 ? " · \(session.currentFPS) FPS" : ""
-        let jit = session.jitReady ? "JIT" : "待检测"
-        return "PS Vita · Vita3K (Vulkan · \(jit)\(fps))"
+        let jit = session.usingInterpreter ? "解释器" : (session.jitReady ? "JIT" : "待检测")
+        return session.stallHint ?? "PS Vita · Vita3K (Vulkan · \(jit)\(fps))"
     }
 
     var body: some View {
@@ -1001,8 +1123,12 @@ struct VitaPlayer: View {
                             .padding(.bottom, 8)
                         }
 
+                        // Give Vita3K a native-aspect drawable, then expand the entire touch surface.
+                        let nativeWidth = fullSize.height * (960.0 / 544.0)
                         VitaSurfaceView(view: session.surfaceView)
-                            .aspectRatio(wide ? nil : (960.0 / 544.0), contentMode: .fit)
+                            .aspectRatio(960.0 / 544.0, contentMode: .fit)
+                            .frame(width: wide ? nativeWidth : nil, height: wide ? fullSize.height : nil)
+                            .scaleEffect(x: wide ? fullSize.width / max(1, nativeWidth) : 1, y: 1)
                             .frame(maxWidth: .infinity, maxHeight: wide ? .infinity : nil)
                             .clipShape(RoundedRectangle(cornerRadius: wide ? 0 : 12, style: .continuous))
                             .padding(.horizontal, wide ? 0 : 10)

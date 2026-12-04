@@ -15,8 +15,9 @@ final class RetroCoreWorker: @unchecked Sendable {
     }
 
     struct Output: @unchecked Sendable {
+        let audioFrames: Int
+        let fps: Double
         let presentedFrame: Bool
-        let audio: [Int16]
         let shutdownRequested: Bool
         let lastLogError: String?
     }
@@ -28,7 +29,7 @@ final class RetroCoreWorker: @unchecked Sendable {
         saves: String,
         moltenVKPath: String?,
         performanceProfile: Int,
-        threeDSLayout: String? = nil
+        threeDSLayout: String, landscape: Bool
     ) throws -> OpenInfo {
         if let moltenVKPath, !moltenVKPath.isEmpty {
             gc_retro_set_moltenvk_path(moltenVKPath)
@@ -36,9 +37,7 @@ final class RetroCoreWorker: @unchecked Sendable {
             gc_retro_set_moltenvk_path(nil)
         }
         gc_retro_set_performance_profile(Int32(performanceProfile))
-        if let threeDSLayout {
-            gc_retro_set_3ds_layout(threeDSLayout)
-        }
+        gc_retro_set_screen_layout(nil, threeDSLayout, landscape)
         guard let core = gc_retro_open(module, rom, bios, saves) else {
             throw Failure(String(cString: gc_retro_error()))
         }
@@ -64,11 +63,8 @@ final class RetroCoreWorker: @unchecked Sendable {
         }
     }
 
-    func setThreeDSLayout(_ layout: String) {
-        gc_retro_set_3ds_layout(layout)
-        if let core {
-            gc_retro_apply_3ds_layout(core, layout)
-        }
+    func setScreenLayout(_ layout: String, landscape: Bool) {
+        gc_retro_set_screen_layout(core, layout, landscape)
     }
 
     func step(
@@ -78,10 +74,11 @@ final class RetroCoreWorker: @unchecked Sendable {
         pointer: (Int16, Int16, Bool),
         save: Bool,
         smoothVideo: Bool,
-        presentFrame: (UnsafeRawPointer, Int, Int, Bool) -> Void
+        presentFrame: (UnsafeRawPointer, Int, Int, Bool) -> Void,
+        consumeAudio: (UnsafePointer<Int16>, Int) -> Void
     ) -> Output {
         guard let core else {
-            return .init(presentedFrame: false, audio: [], shutdownRequested: false, lastLogError: nil)
+            return .init(audioFrames: 0, fps: 0, presentedFrame: false, shutdownRequested: false, lastLogError: nil)
         }
         gc_retro_set_analog(core, axes[0], axes[1], axes[2], axes[3])
         gc_retro_set_pointer(core, pointer.0, pointer.1, pointer.2)
@@ -90,8 +87,13 @@ final class RetroCoreWorker: @unchecked Sendable {
             if gc_retro_shutdown_requested(core) { break }
         }
         if save { gc_retro_save(core) }
-        let frames = audioScratch.withUnsafeMutableBufferPointer { gc_retro_audio(core, $0.baseAddress, $0.count / 2) }
-        let samples = frames > 0 ? Array(audioScratch.prefix(frames * 2)) : []
+        let frames = audioScratch.withUnsafeMutableBufferPointer { ptr -> Int in
+            let count = gc_retro_audio(core, ptr.baseAddress, ptr.count / 2)
+            if count > 0, let base = ptr.baseAddress {
+                consumeAudio(base, count)
+            }
+            return count
+        }
         var width: Int32 = 0, height: Int32 = 0
         var serial: UInt64 = 0
         var presented = false
@@ -106,7 +108,7 @@ final class RetroCoreWorker: @unchecked Sendable {
             let text = String(cString: gc_retro_last_log_error())
             return text.isEmpty ? nil : text
         }() : nil
-        return .init(presentedFrame: presented, audio: samples, shutdownRequested: shutdown, lastLogError: logErr)
+        return .init(audioFrames: frames, fps: gc_retro_fps(core), presentedFrame: presented, shutdownRequested: shutdown, lastLogError: logErr)
     }
 
     func save() {

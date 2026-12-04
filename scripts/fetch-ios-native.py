@@ -9,6 +9,8 @@ import sys
 import tempfile
 import zipfile
 
+from ios_vita_interpreter import stage_vita_core
+
 cache, destination = map(Path, sys.argv[1:3])
 requested = [r.strip() for r in sys.argv[3].split(",") if r.strip()] if len(sys.argv) > 3 else ["cemu"]
 cache.mkdir(parents=True, exist_ok=True)
@@ -109,11 +111,43 @@ for runtime in requested:
             executable = fw_work / dst_fw
             if not executable.is_file():
                 raise RuntimeError(f"Missing framework binary {src_fw} in {archive.name}")
+            if runtime == "vita3k" and dst_fw == "Vita3KCore":
+                stage_vita_core(cache, executable, destination, fetch)
             executable.chmod(0o755)
             subprocess.run(["xcrun", "lipo", "-verify_arch", "arm64", executable], check=True)
             build = subprocess.check_output(["xcrun", "vtool", "-arch", "arm64", "-show-build", executable], text=True)
             if "platform IOS\n" not in build:
                 raise RuntimeError(f"Native framework {src_fw} is not an iOS device binary")
+            if runtime == "cemu" and dst_fw == "Cemu":
+                # MuffinEMU v11.8 MetalRenderer::SwapBuffers(bool, bool) and
+                # MetalRenderer::SwapBuffer(bool) both acquire and clear a fresh
+                # drawable to black when an output received no draw this swap,
+                # causing severe black-frame flickering. Skip presenting when
+                # m_drawable is null so each CAMetalLayer keeps its last valid frame.
+                # All arm64 blocks below are pinned by the MuffinEMU v11.8 IPA digest.
+                binary = executable.read_bytes()
+                patches = [
+                    (
+                        "MetalRenderer::SwapBuffers (TV empty-drawable black flash)",
+                        bytes.fromhex("788e40f9 f70302aa d80500b4 a8740090"),
+                        bytes.fromhex("788e40f9 f70302aa b80900b4 a8740090"),
+                    ),
+                    (
+                        "MetalRenderer::SwapBuffers (Pad empty-drawable black flash)",
+                        bytes.fromhex("800900b4 77c240f9 b70500b4 a8740090"),
+                        bytes.fromhex("800900b4 77c240f9 570900b4 a8740090"),
+                    ),
+                    (
+                        "MetalRenderer::SwapBuffer (single-output empty-drawable black flash)",
+                        bytes.fromhex("2cf7ff97 40040034 360200b5 a00a40f9"),
+                        bytes.fromhex("760400b4 2bf7ff97 20040034 10000014"),
+                    ),
+                ]
+                for label, original, patched in patches:
+                    if binary.count(original) != 1:
+                        raise RuntimeError(f"Unexpected Cemu binary layout for {label}")
+                    binary = binary.replace(original, patched, 1)
+                executable.write_bytes(binary)
             if src_fw != dst_fw:
                 subprocess.run(
                     ["xcrun", "install_name_tool", "-id", f"@rpath/{dst_fw}.framework/{dst_fw}", str(executable)],

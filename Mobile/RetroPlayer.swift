@@ -1,5 +1,6 @@
 import AVFoundation
 import GameController
+import os.lock
 import SwiftUI
 import UIKit
 #if canImport(GameCenterSaveSupport)
@@ -77,47 +78,25 @@ struct RetroPlayer: View {
                             .buttonStyle(PhoneTactileButtonStyle())
                     }
                     .padding(24)
-                } else if wide {
-                    ZStack {
-                        screenArea(rounded: false)
-
-                        if showVirtualPad {
-                            HStack {
-                                leftControls(padSide: padSide)
-                                Spacer()
-                                rightControls(padSide: padSide)
-                            }
-                            .padding(.leading, max(safeInsets.leading, 14))
-                            .padding(.trailing, max(safeInsets.trailing, 14))
-                            .padding(.top, max(safeInsets.top, 12))
-                            .padding(.bottom, max(safeInsets.bottom, 12))
-                            .opacity(padOpacity)
-                            .transition(.opacity)
-                        }
-                    }
-                    .overlay(alignment: .top) {
-                        PlayerFloatingPill(title: rom.title, hasController: hasController) {
-                            openPauseMenu()
-                        }
-                        .padding(.top, max(safeInsets.top, 10))
-                    }
                 } else {
                     VStack(spacing: 0) {
-                        HStack {
-                            Spacer()
-                            PlayerFloatingPill(title: rom.title, hasController: hasController) {
-                                openPauseMenu()
+                        if !wide {
+                            HStack {
+                                Spacer()
+                                PlayerFloatingPill(title: rom.title, hasController: hasController) {
+                                    openPauseMenu()
+                                }
+                                Spacer()
                             }
-                            Spacer()
+                            .padding(.top, max(safeInsets.top, 8) + 4)
+                            .padding(.bottom, 8)
                         }
-                        .padding(.top, max(safeInsets.top, 8) + 4)
-                        .padding(.bottom, 8)
 
-                        screenArea(rounded: true)
-                            .padding(.horizontal, 10)
-                            .padding(.bottom, 10)
+                        screenArea(landscape: wide)
+                            .padding(.horizontal, wide ? 0 : 10)
+                            .padding(.bottom, wide ? 0 : 10)
 
-                        if showVirtualPad {
+                        if !wide && showVirtualPad {
                             VStack(spacing: 14) {
                                 if hasShoulders {
                                     HStack {
@@ -193,7 +172,7 @@ struct RetroPlayer: View {
                             }
                             .opacity(padOpacity)
                             .transition(.opacity)
-                        } else {
+                        } else if !wide {
                             VStack(spacing: 6) {
                                 Image(systemName: "gamecontroller.fill")
                                     .font(.system(size: 20))
@@ -208,6 +187,29 @@ struct RetroPlayer: View {
                             .frame(maxWidth: .infinity)
                             .padding(.top, 28)
                             .padding(.bottom, max(safeInsets.bottom, 28) + 8)
+                        }
+                    }
+                    .overlay {
+                        if wide && showVirtualPad {
+                            HStack {
+                                leftControls(padSide: padSide)
+                                Spacer()
+                                rightControls(padSide: padSide)
+                            }
+                            .padding(.leading, max(safeInsets.leading, 14))
+                            .padding(.trailing, max(safeInsets.trailing, 14))
+                            .padding(.top, max(safeInsets.top, 12))
+                            .padding(.bottom, max(safeInsets.bottom, 12))
+                            .opacity(padOpacity)
+                            .transition(.opacity)
+                        }
+                    }
+                    .overlay(alignment: .top) {
+                        if wide {
+                            PlayerFloatingPill(title: rom.title, hasController: hasController) {
+                                openPauseMenu()
+                            }
+                            .padding(.top, max(safeInsets.top, 10))
                         }
                     }
                 }
@@ -237,7 +239,7 @@ struct RetroPlayer: View {
                                 .pickerStyle(.segmented)
                             }
                         }
-                        if rom.platform.id == "threeDS" {
+                        if rom.platform.id == "threeDS" && !wide {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("3DS 双屏布局（Azahar）")
                                     .font(.system(size: 12))
@@ -257,21 +259,23 @@ struct RetroPlayer: View {
             }
             .animation(.easeOut(duration: 0.18), value: showVirtualPad)
             .animation(.easeOut(duration: 0.16), value: showingPauseMenu)
+            .onChange(of: wide) { _, wide in
+                session.setScreenLayout(threeDSLayout, landscape: wide)
+            }
+            .onChange(of: threeDSLayout) { _, layout in
+                session.setScreenLayout(layout, landscape: wide)
+            }
+            .task {
+                syncControllerState()
+                session.start(rom: rom, library: library, performanceMode: performanceMode,
+                              threeDSLayout: threeDSLayout, landscape: wide)
+            }
         }
         .background(Color.black.ignoresSafeArea())
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
-        .task {
-            syncControllerState()
-            session.start(rom: rom, library: library, performanceMode: performanceMode, threeDSLayout: threeDSLayout)
-        }
         .onChange(of: performanceMode) { _, mode in
             session.setPerformanceProfile(mode)
-        }
-        .onChange(of: threeDSLayout) { _, layout in
-            if rom.platform.id == "threeDS" {
-                session.setThreeDSLayout(layout)
-            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { _ in
             syncControllerState()
@@ -304,11 +308,11 @@ struct RetroPlayer: View {
         }
     }
 
-    private func screenArea(rounded: Bool) -> some View {
+    private func screenArea(landscape: Bool) -> some View {
         ZStack {
-            RetroScreenView(view: session.screenView)
+            RetroScreenView(view: session.screenView, fillsPlayer: landscape)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipShape(RoundedRectangle(cornerRadius: rounded ? 12 : 0, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: landscape ? 0 : 12, style: .continuous))
             if !session.hasFrame {
                 ProgressView("正在读取游戏")
                     .tint(.white)
@@ -390,6 +394,110 @@ struct RetroPlayer: View {
     }
 }
 
+/// Thread-safe audio output that converts and schedules PCM buffers directly
+/// off the worker queue without bouncing audio samples through the main actor.
+private final class RetroAudioSink: @unchecked Sendable {
+    private var lock = os_unfair_lock()
+    private var engine: AVAudioEngine?
+    private var player: AVAudioPlayerNode?
+    private var format: AVAudioFormat?
+    private var queuedFrames = 0
+    private var generation = 0
+
+    func start(sampleRate: Double) {
+        guard (8_000...192_000).contains(sampleRate),
+              let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2) else { return }
+        let engine = AVAudioEngine()
+        let node = AVAudioPlayerNode()
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: format)
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
+            try AVAudioSession.sharedInstance().setActive(true)
+            try engine.start()
+            node.play()
+            os_unfair_lock_lock(&lock)
+            self.engine = engine
+            self.player = node
+            self.format = format
+            self.queuedFrames = 0
+            self.generation += 1
+            os_unfair_lock_unlock(&lock)
+        } catch {
+            engine.stop()
+        }
+    }
+
+    func setPaused(_ paused: Bool) {
+        os_unfair_lock_lock(&lock)
+        let engine = self.engine
+        let player = self.player
+        os_unfair_lock_unlock(&lock)
+        if paused {
+            player?.pause()
+        } else {
+            if let engine, !engine.isRunning {
+                do { try engine.start() } catch { return }
+            }
+            player?.play()
+        }
+    }
+
+    func stop() {
+        os_unfair_lock_lock(&lock)
+        let engine = self.engine
+        let player = self.player
+        self.engine = nil
+        self.player = nil
+        self.format = nil
+        self.queuedFrames = 0
+        self.generation += 1
+        os_unfair_lock_unlock(&lock)
+        player?.stop()
+        engine?.stop()
+    }
+
+    func enqueue(interleaved samples: UnsafePointer<Int16>, frames: Int) {
+        guard frames > 0 else { return }
+        os_unfair_lock_lock(&lock)
+        let player = self.player
+        let format = self.format
+        let generation = self.generation
+        let maxQueued = format.map { Int($0.sampleRate / 5) } ?? 0
+        if player == nil || format == nil || queuedFrames >= maxQueued {
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+        queuedFrames += frames
+        os_unfair_lock_unlock(&lock)
+
+        guard let player, let format,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
+              let channels = buffer.floatChannelData else {
+            os_unfair_lock_lock(&lock)
+            if self.generation == generation { queuedFrames = max(0, queuedFrames - frames) }
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+        buffer.frameLength = AVAudioFrameCount(frames)
+        let left = channels[0]
+        let right = channels[1]
+        let scale: Float = 1.0 / 32768.0
+        for i in 0..<frames {
+            left[i] = Float(samples[i * 2]) * scale
+            right[i] = Float(samples[i * 2 + 1]) * scale
+        }
+        player.scheduleBuffer(buffer, completionCallbackType: .dataConsumed) { [weak self] _ in
+            guard let self else { return }
+            os_unfair_lock_lock(&self.lock)
+            if self.generation == generation {
+                self.queuedFrames = max(0, self.queuedFrames - frames)
+            }
+            os_unfair_lock_unlock(&self.lock)
+        }
+    }
+}
+
 private final class RetroDisplayLinkProxy: NSObject {
     weak var target: RetroSession?
     init(target: RetroSession) { self.target = target }
@@ -425,14 +533,12 @@ private final class RetroSession: NSObject, ObservableObject {
     private var generation = 0
     private var displayLink: CADisplayLink?
     private var lastFrame = 0.0
+    private var audioDeadline = 0.0
+    private var sampleRate = 0.0
     private var nextFrame = 0.0
-    private var audioEngine: AVAudioEngine?
-    private var player: AVAudioPlayerNode?
-    private var audioFormat: AVAudioFormat?
-    private var audioFrames = 0
-    private var audioGeneration = 0
+    private let audioSink = RetroAudioSink()
 
-    func start(rom: PhoneLibrary.ROM, library: PhoneLibrary, performanceMode: Int, threeDSLayout: String = "default") {
+    func start(rom: PhoneLibrary.ROM, library: PhoneLibrary, performanceMode: Int, threeDSLayout: String, landscape: Bool) {
         guard !opened, !starting else { return }
         if let runtime = rom.platform.runtime {
             error = "此游戏需要通过对应的原生模拟器入口启动（\(runtime)）。"
@@ -545,7 +651,7 @@ private final class RetroSession: NSObject, ObservableObject {
                     saves: saves.path,
                     moltenVKPath: moltenVKPath,
                     performanceProfile: performanceMode,
-                    threeDSLayout: rom.platform.id == "threeDS" ? threeDSLayout : nil
+                    threeDSLayout: threeDSLayout, landscape: landscape
                 )
             }
             DispatchQueue.main.async {
@@ -560,19 +666,20 @@ private final class RetroSession: NSObject, ObservableObject {
                 case let .success(info):
                     self.opened = true
                     self.frameRate = info.fps
+                    self.sampleRate = info.sampleRate
                     self.isHardwareRendered = info.isHardwareRendered
                     self.jitAvailable = info.jitAvailable
-                    if self.platformID == "psp" && info.isHardwareRendered {
-                        // Hardware Vulkan + IR Interpreter PSP easily keeps 60fps; allow 2-frame catch-up for smooth pacing.
-                        self.maxFramesPerTick = 2
-                    }
+                    // PPSSPP advances its own game clock in retro_run. Running two frames
+                    // on one display tick makes games race ahead after a missed vsync.
+                    if self.platformID == "psp" { self.maxFramesPerTick = 1 }
                     let proxy = RetroDisplayLinkProxy(target: self)
                     let link = CADisplayLink(target: proxy, selector: #selector(RetroDisplayLinkProxy.tick(_:)))
                     let preferred = Float(min(60, max(30, info.fps.rounded())))
-                    link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: preferred)
+                    let minimum = preferred >= 55 ? preferred : Float(30)
+                    link.preferredFrameRateRange = CAFrameRateRange(minimum: minimum, maximum: 60, preferred: preferred)
                     link.add(to: .main, forMode: .common)
                     self.displayLink = link
-                    self.startAudio(sampleRate: info.sampleRate)
+                    self.audioSink.start(sampleRate: info.sampleRate)
                 case let .failure(err):
                     let instructions: [String: String] = [
                         "ps1": "应用已内置标准 PS1 BIOS（scph5500/5501/5502）；如仍无法启动，请检查光盘镜像（.cue/.bin/.chd/.pbp）是否完整。",
@@ -591,10 +698,11 @@ private final class RetroSession: NSObject, ObservableObject {
         }
     }
 
-    func setThreeDSLayout(_ layout: String) {
+    func setScreenLayout(_ layout: String, landscape: Bool) {
+        guard platformID == "nds" || platformID == "threeDS" else { return }
         let worker = worker
         RetroCoreWorker.queue.async {
-            worker.setThreeDSLayout(layout)
+            worker.setScreenLayout(layout, landscape: landscape)
         }
     }
 
@@ -603,17 +711,15 @@ private final class RetroSession: NSObject, ObservableObject {
         if paused {
             let worker = worker
             RetroCoreWorker.queue.async { worker.save() }
-            player?.pause()
+            audioSink.setPaused(true)
             heldButtons = 0
             for i in 0..<16 { latchFrames[i] = 0 }
             axes = [0, 0, 0, 0]
             pointer = (0, 0, false)
         } else {
+            audioDeadline = 0
             nextFrame = 0
-            if let engine = audioEngine, !engine.isRunning {
-                do { try engine.start() } catch { return }
-            }
-            player?.play()
+            audioSink.setPaused(false)
         }
     }
 
@@ -649,12 +755,7 @@ private final class RetroSession: NSObject, ObservableObject {
         displayLink?.invalidate()
         displayLink = nil
         GCController.stopWirelessControllerDiscovery()
-        player?.stop()
-        audioEngine?.stop()
-        audioGeneration += 1
-        audioFrames = 0
-        audioEngine = nil
-        player = nil
+        audioSink.stop()
         generation += 1
         starting = false
         opened = false
@@ -701,25 +802,31 @@ private final class RetroSession: NSObject, ObservableObject {
     }
 
     func runFrame(_ link: CADisplayLink) {
-        guard opened, !inFlight else { return }
+        runFrame(at: link.timestamp)
+    }
+
+    private func runFrame(at timestamp: CFTimeInterval) {
+        guard opened, !inFlight, displayLink?.isPaused == false else { return }
+        if platformID == "psp", audioDeadline > timestamp + 0.035 { return }
         let duration = 1 / frameRate
-        if nextFrame == 0 || link.timestamp - nextFrame > 0.15 { nextFrame = link.timestamp }
-        if lastFrame == 0 { lastFrame = link.timestamp }
+        if nextFrame == 0 || timestamp - nextFrame > 0.15 { nextFrame = timestamp }
+        if lastFrame == 0 { lastFrame = timestamp }
         var count = 0
-        while nextFrame <= link.timestamp + 0.001, count < maxFramesPerTick {
+        while nextFrame <= timestamp + 0.001, count < maxFramesPerTick {
             nextFrame += duration
             count += 1
         }
         guard count > 0 else { return }
-        if nextFrame < link.timestamp {
-            nextFrame = link.timestamp
+        if nextFrame < timestamp {
+            nextFrame = timestamp
         }
-        let save = link.timestamp - lastFrame > 10
-        if save { lastFrame = link.timestamp }
+        let save = timestamp - lastFrame > 10
+        if save { lastFrame = timestamp }
 
         let snapshot = consumeInput(frames: count)
         let worker = worker
         let screenView = screenView
+        let audioSink = audioSink
         let smoothVideo = smoothVideo
         let token = generation
         inFlight = true
@@ -730,14 +837,25 @@ private final class RetroSession: NSObject, ObservableObject {
                 axes: snapshot.axes,
                 pointer: snapshot.pointer,
                 save: save,
-                smoothVideo: smoothVideo
-            ) { pixels, width, height, smooth in
-                screenView.update(pixels: pixels, width: width, height: height, smooth: smooth)
-            }
+                smoothVideo: smoothVideo,
+                presentFrame: { pixels, width, height, smooth in
+                    screenView.update(pixels: pixels, width: width, height: height, smooth: smooth)
+                },
+                consumeAudio: { samples, frames in
+                    audioSink.enqueue(interleaved: samples, frames: frames)
+                }
+            )
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.inFlight = false
                 guard self.opened, self.generation == token else { return }
+                if self.platformID == "psp" {
+                    if output.fps.isFinite && (1...240).contains(output.fps) { self.frameRate = output.fps }
+                    if self.sampleRate > 0 && output.audioFrames > 0 {
+                        self.audioDeadline = max(timestamp - 0.035, self.audioDeadline)
+                            + Double(output.audioFrames) / self.sampleRate
+                    }
+                }
                 if output.shutdownRequested {
                     let detail = output.lastLogError.map { "（\($0)）" } ?? ""
                     let hint = self.platformID == "ps2"
@@ -747,9 +865,13 @@ private final class RetroSession: NSObject, ObservableObject {
                     self.error = "核心运行异常退出\(detail)\(hint)"
                     return
                 }
-                self.enqueueAudio(output.audio)
                 if output.presentedFrame && !self.hasFrame {
                     self.hasFrame = true
+                }
+                // A slow 3DS step may finish just after vsync. Start the next due
+                // step immediately, preserving the same emulation deadline.
+                if self.platformID == "threeDS", CACurrentMediaTime() >= self.nextFrame {
+                    self.runFrame(at: CACurrentMediaTime())
                 }
             }
         }
@@ -774,45 +896,5 @@ private final class RetroSession: NSObject, ObservableObject {
         if pad.leftThumbstickButton?.isPressed == true { flags |= (1 << 14) }
         if pad.rightThumbstickButton?.isPressed == true { flags |= (1 << 15) }
         return flags
-    }
-
-    private func startAudio(sampleRate: Double) {
-        guard (8_000...192_000).contains(sampleRate),
-              let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2) else { return }
-        let engine = AVAudioEngine()
-        let node = AVAudioPlayerNode()
-        engine.attach(node)
-        engine.connect(node, to: engine.mainMixerNode, format: format)
-        do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
-            try AVAudioSession.sharedInstance().setActive(true)
-            try engine.start()
-            node.play()
-            audioEngine = engine
-            player = node
-            audioFormat = format
-        } catch {
-            engine.stop()
-        }
-    }
-
-    private func enqueueAudio(_ samples: [Int16]) {
-        let frames = samples.count / 2
-        guard frames > 0, let player, let format = audioFormat, audioFrames < Int(format.sampleRate / 5),
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
-              let channels = buffer.floatChannelData else { return }
-        buffer.frameLength = AVAudioFrameCount(frames)
-        for i in 0..<frames {
-            channels[0][i] = Float(samples[i * 2]) / 32768
-            channels[1][i] = Float(samples[i * 2 + 1]) / 32768
-        }
-        audioFrames += frames
-        let generation = audioGeneration
-        player.scheduleBuffer(buffer, completionCallbackType: .dataConsumed) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.audioGeneration == generation else { return }
-                self.audioFrames -= frames
-            }
-        }
     }
 }

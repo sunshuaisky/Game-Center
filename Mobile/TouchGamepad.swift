@@ -65,11 +65,13 @@ struct PhoneTactileButtonStyle: ButtonStyle {
 /// `CGImage` per frame and without blocking the main thread / touch controls.
 /// Falls back to a `CALayer` presenter if Metal is unavailable.
 final class RetroScreenUIView: UIView {
+    override class var layerClass: AnyClass { CAMetalLayer.self }
     var onPointer: ((CGFloat, CGFloat, Bool) -> Void)?
     private var activeTouch: UITouch?
 
     private var lock = os_unfair_lock()
     private var frameSize: CGSize = .zero
+    private var fillDrawable = false
     private var drawableBounds: CGSize = .zero
     private var lastSmooth = false
 
@@ -163,13 +165,14 @@ final class RetroScreenUIView: UIView {
         isMultipleTouchEnabled = false
 
         if let mtlDevice, pipeline != nil, queue != nil {
-            let mLayer = CAMetalLayer()
+            let mLayer = layer as! CAMetalLayer
             mLayer.device = mtlDevice
             mLayer.pixelFormat = .bgra8Unorm
             mLayer.framebufferOnly = true
+            mLayer.maximumDrawableCount = 3
+            mLayer.presentsWithTransaction = false
             mLayer.isOpaque = true
             mLayer.actions = ["bounds": NSNull(), "position": NSNull(), "contents": NSNull()]
-            layer.addSublayer(mLayer)
             self.metalLayer = mLayer
         } else {
             fallbackLayer.contentsGravity = .resizeAspect
@@ -182,21 +185,30 @@ final class RetroScreenUIView: UIView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    // The video region itself can be wide even when the player is in portrait.
+    func setFillsPlayer(_ fill: Bool) {
+        os_unfair_lock_lock(&lock)
+        let changed = fillDrawable != fill
+        fillDrawable = fill
+        os_unfair_lock_unlock(&lock)
+        if changed { fallbackLayer.contentsGravity = fill ? .resize : .resizeAspect }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let scale = window?.screen.scale ?? traitCollection.displayScale
         if let mLayer = metalLayer {
             let w = max(1, (bounds.width * scale).rounded())
             let h = max(1, (bounds.height * scale).rounded())
-            mLayer.frame = bounds
+            let sizeChanged = mLayer.drawableSize.width != w || mLayer.drawableSize.height != h
             mLayer.contentsScale = scale
-            mLayer.drawableSize = CGSize(width: w, height: h)
+            if sizeChanged { mLayer.drawableSize = CGSize(width: w, height: h) }
             os_unfair_lock_lock(&lock)
             drawableBounds = CGSize(width: w, height: h)
             let hasTexture = (texture != nil)
             let smooth = lastSmooth
             os_unfair_lock_unlock(&lock)
-            if hasTexture {
+            if sizeChanged && hasTexture {
                 presentCurrentTexture(smooth: smooth)
             }
         } else {
@@ -257,6 +269,7 @@ final class RetroScreenUIView: UIView {
         os_unfair_lock_lock(&lock)
         let tex = texture
         let srcSize = frameSize
+        let fill = fillDrawable
         let dstSize = drawableBounds
         os_unfair_lock_unlock(&lock)
 
@@ -267,16 +280,9 @@ final class RetroScreenUIView: UIView {
             guard let drawable = mLayer.nextDrawable(),
                   let cmd = queue.makeCommandBuffer() else { return }
 
-            let dstW = Double(drawable.texture.width)
-            let dstH = Double(drawable.texture.height)
-            let srcAspect = Double(srcSize.width / srcSize.height)
-            let dstAspect = dstW / max(1.0, dstH)
-            var scale = SIMD2<Float>(1, 1)
-            if dstAspect > srcAspect {
-                scale.x = Float(srcAspect / dstAspect)
-            } else if srcAspect > dstAspect {
-                scale.y = Float(dstAspect / srcAspect)
-            }
+            let destination = CGSize(width: drawable.texture.width, height: drawable.texture.height)
+            let rect = Self.videoRect(source: srcSize, destination: destination, fill: fill)
+            var scale = SIMD2<Float>(Float(rect.width / destination.width), Float(rect.height / destination.height))
 
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = drawable.texture
@@ -303,9 +309,19 @@ final class RetroScreenUIView: UIView {
         fallbackLayer.contents = image
     }
 
+    private static func videoRect(source: CGSize, destination: CGSize, fill: Bool) -> CGRect {
+        if fill { return CGRect(origin: .zero, size: destination) }
+        let scale = min(destination.width / source.width, destination.height / source.height)
+        let width = source.width * scale
+        let height = source.height * scale
+        return CGRect(x: (destination.width - width) / 2, y: (destination.height - height) / 2,
+                      width: width, height: height)
+    }
+
     private func report(_ touch: UITouch, pressed: Bool) {
         os_unfair_lock_lock(&lock)
         let size = frameSize
+        let fill = fillDrawable
         os_unfair_lock_unlock(&lock)
         guard pressed, size.width > 0, size.height > 0,
               bounds.width > 0, bounds.height > 0 else {
@@ -313,11 +329,9 @@ final class RetroScreenUIView: UIView {
             return
         }
         let point = touch.location(in: self)
-        let scale = min(bounds.width / size.width, bounds.height / size.height)
-        let renderedWidth = size.width * scale
-        let renderedHeight = size.height * scale
-        let x = (point.x - (bounds.width - renderedWidth) / 2) / max(1, renderedWidth)
-        let y = (point.y - (bounds.height - renderedHeight) / 2) / max(1, renderedHeight)
+        let rect = Self.videoRect(source: size, destination: bounds.size, fill: fill)
+        let x = (point.x - rect.minX) / rect.width
+        let y = (point.y - rect.minY) / rect.height
         onPointer?(x, y, (0...1).contains(x) && (0...1).contains(y))
     }
 
@@ -347,8 +361,9 @@ final class RetroScreenUIView: UIView {
 
 struct RetroScreenView: UIViewRepresentable {
     let view: RetroScreenUIView
+    let fillsPlayer: Bool
     func makeUIView(context: Context) -> RetroScreenUIView { view }
-    func updateUIView(_ uiView: RetroScreenUIView, context: Context) {}
+    func updateUIView(_ uiView: RetroScreenUIView, context: Context) { uiView.setFillsPlayer(fillsPlayer) }
 }
 
 // MARK: - Single Multi-Touch Virtual Button
@@ -577,7 +592,7 @@ final class TouchDiamondPadUIView: UIView {
     }
 
     var onChange: ((State) -> Void)?
-    private var labels = Labels(top: "X", left: "Y", right: "A", bottom: "B")
+    private var labels = Labels(top: nil, left: nil, right: nil, bottom: nil)
     private var activeTouches = Set<UITouch>()
     private var current = State()
     private let topView = UILabel(), leftView = UILabel(), rightView = UILabel(), bottomView = UILabel()

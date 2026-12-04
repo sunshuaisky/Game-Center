@@ -92,6 +92,7 @@ typedef PFN_vkVoidFunction (*PFN_vkGetDeviceProcAddr)(VkDevice, const char *);
 #define VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT 0x00000001u
 #define VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT 0x00000002u
 #define VK_MEMORY_PROPERTY_HOST_COHERENT_BIT 0x00000004u
+#define VK_MEMORY_PROPERTY_HOST_CACHED_BIT 0x00000008u
 
 #define VK_QUEUE_GRAPHICS_BIT 0x00000001u
 #define VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT 0x00000002u
@@ -716,7 +717,14 @@ static bool ensure_staging(GCRetroVulkanHost *vk, uint32_t width, uint32_t heigh
     if (vk->vkCreateBuffer(vk->device, &buf_info, NULL, &vk->staging_buffer) != VK_SUCCESS) { destroy_staging(vk); return false; }
     VkMemoryRequirements buf_req;
     vk->vkGetBufferMemoryRequirements(vk->device, vk->staging_buffer, &buf_req);
-    uint32_t buf_mem_type = find_memory_type(vk, buf_req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    uint32_t buf_mem_type = find_memory_type(
+        vk,
+        buf_req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+    );
+    if (buf_mem_type == UINT32_MAX) {
+        buf_mem_type = find_memory_type(vk, buf_req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    }
     if (buf_mem_type == UINT32_MAX) { destroy_staging(vk); return false; }
 
     VkMemoryAllocateInfo buf_alloc = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, buf_req.size, buf_mem_type };
@@ -972,8 +980,8 @@ void gc_ios_vk_destroy(GCRetroVulkanHost *vk) {
     }
     if (vk->core_owns_device && vk->core_destroy_device) {
         vk->core_destroy_device();
-    }
-    if (vk->device && vk->vkDestroyDevice) {
+        vk->device = NULL;
+    } else if (vk->device && vk->vkDestroyDevice) {
         vk->vkDestroyDevice(vk->device, NULL);
     }
     if (vk->instance && vk->vkDestroyInstance) {

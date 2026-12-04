@@ -8,8 +8,7 @@ bool gc_ios_jit_available(void);
 void gc_retro_set_moltenvk_path(const char *path);
 void gc_retro_set_performance_profile(int profile);
 void gc_retro_apply_performance_profile(GCRetro *core, int profile);
-void gc_retro_set_3ds_layout(const char *layout);
-void gc_retro_apply_3ds_layout(GCRetro *core, const char *layout);
+void gc_retro_set_screen_layout(GCRetro *core, const char *layout, bool landscape);
 bool gc_retro_is_hw_rendered(GCRetro *core);
 
 GCRetro *gc_retro_open(const char *core, const char *rom, const char *system, const char *save);

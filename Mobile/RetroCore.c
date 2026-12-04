@@ -27,6 +27,7 @@ bool gc_ios_jit_available(void) {
 
 static char g_moltenvk_path[1024];
 static int g_performance_profile = 0; /* 0 = Performance (default), 1 = Balanced, 2 = Quality */
+static bool g_landscape;
 static char g_3ds_layout[64] = "default";
 
 void gc_retro_set_moltenvk_path(const char *path) {
@@ -41,14 +42,6 @@ void gc_retro_set_performance_profile(int profile) {
     if (profile < 0) profile = 0;
     if (profile > 2) profile = 2;
     g_performance_profile = profile;
-}
-
-void gc_retro_set_3ds_layout(const char *layout) {
-    if (!layout || !layout[0]) {
-        snprintf(g_3ds_layout, sizeof(g_3ds_layout), "default");
-        return;
-    }
-    snprintf(g_3ds_layout, sizeof(g_3ds_layout), "%s", layout);
 }
 
 /* Libretro HW render structures */
@@ -188,8 +181,9 @@ void gc_retro_apply_performance_profile(GCRetro *s, int profile) {
     s->options_dirty = true;
 }
 
-void gc_retro_apply_3ds_layout(GCRetro *s, const char *layout) {
-    gc_retro_set_3ds_layout(layout);
+void gc_retro_set_screen_layout(GCRetro *s, const char *layout, bool landscape) {
+    g_landscape = landscape;
+    snprintf(g_3ds_layout, sizeof(g_3ds_layout), "%s", layout && *layout ? layout : "default");
     if (!s) return;
     s->options_dirty = true;
 }
@@ -205,6 +199,7 @@ static const char *resolve_tuned_option(const GCRetro *s, const char *key) {
     const int p = s->performance_profile; /* 0=Performance, 1=Balanced, 2=Quality */
 
     /* ---- NDS (DeSmuME) ---- */
+    if (!strcmp(key, "desmume_screens_layout")) return g_landscape ? "left/right" : "top/bottom";
     if (!strcmp(key, "desmume_cpu_mode")) return jit ? "jit" : "interpreter";
     if (!strcmp(key, "desmume_pointer_type")) return "touch";
     if (!strcmp(key, "desmume_frameskip")) return p == 0 ? "1" : "0";
@@ -268,8 +263,9 @@ static const char *resolve_tuned_option(const GCRetro *s, const char *key) {
     if (!strcmp(key, "citra_resolution_factor")) return (has_vk && p == 2) ? "2" : "1";
     if (!strcmp(key, "citra_texture_filter")) return "none";
     if (!strcmp(key, "citra_texture_sampling")) return p == 0 ? "NearestNeighbor" : "Linear";
-    if (!strcmp(key, "citra_layout_option")) return g_3ds_layout;
-    if (!strcmp(key, "citra_swap_screen")) return "Top Screen";
+    if (!strcmp(key, "citra_layout_option")) return g_landscape || !strcmp(g_3ds_layout, "default") ? "custom" : g_3ds_layout;
+    if (!strcmp(key, "citra_custom_layout_config")) return g_landscape ? "0,0,400,240,400,0,320,240" : "0,0,400,240,40,240,320,240";
+    if (!strcmp(key, "citra_swap_screen")) return "Top";
     if (!strcmp(key, "citra_render_3d")) return "off";
     if (!strcmp(key, "citra_factor_3d")) return "0";
     if (!strcmp(key, "citra_use_virtual_sd")) return "enabled";
@@ -282,8 +278,8 @@ static const char *resolve_tuned_option(const GCRetro *s, const char *key) {
 
     /* ---- PSP (Manic EMU PPSSPP — IR Interpreter + Vulkan/MoltenVK GPU) ---- */
     if (!strcmp(key, "ppsspp_cpu_core")) return jit ? "Dynarec (JIT)" : "IR Interpreter";
-    if (!strcmp(key, "ppsspp_backend")) return "none";
-    if (!strcmp(key, "ppsspp_software_rendering")) return "enabled";
+    if (!strcmp(key, "ppsspp_backend")) return has_vk ? "vulkan" : "none";
+    if (!strcmp(key, "ppsspp_software_rendering")) return has_vk ? "disabled" : "enabled";
     if (!strcmp(key, "ppsspp_software_rendering_jit")) return "disabled";
     if (!strcmp(key, "ppsspp_gpu_hardware_transform")) return "enabled";
     if (!strcmp(key, "ppsspp_software_skinning")) return "enabled";
@@ -296,14 +292,14 @@ static const char *resolve_tuned_option(const GCRetro *s, const char *key) {
     if (!strcmp(key, "ppsspp_fast_memory")) return "enabled";
     if (!strcmp(key, "ppsspp_ignore_bad_memory_access")) return "enabled";
     if (!strcmp(key, "ppsspp_io_timing_method")) return "Fast";
-    if (!strcmp(key, "ppsspp_auto_frameskip")) return p == 0 ? "enabled" : "disabled";
-    if (!strcmp(key, "ppsspp_frameskip")) return p == 0 ? "1" : "0";
+    if (!strcmp(key, "ppsspp_auto_frameskip")) return has_vk ? "disabled" : "enabled";
+    if (!strcmp(key, "ppsspp_frameskip")) return has_vk ? "0" : "1";
     if (!strcmp(key, "ppsspp_frameskiptype")) return "Number of frames";
-    if (!strcmp(key, "ppsspp_frame_duplication")) return "enabled";
-    if (!strcmp(key, "ppsspp_inflight_frames")) return "Up to 2";
+    if (!strcmp(key, "ppsspp_frame_duplication")) return "disabled";
+    if (!strcmp(key, "ppsspp_inflight_frames")) return "Up to 1";
     if (!strcmp(key, "ppsspp_internal_resolution")) {
         if (!has_vk) return "480x272";
-        return p == 0 ? "480x272" : (p == 1 ? "960x544" : "1440x816");
+        return p == 2 ? "1440x816" : "960x544";
     }
 
     /* ---- PS1 (PCSX-ReARMed / SwanStation) ---- */
