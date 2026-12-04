@@ -74,6 +74,7 @@ struct GCRetro {
     void *handle, *rom;
     char *rom_path, *system, *save, *battery;
     struct Timing timing;
+    float aspect_ratio;
     uint32_t *pixels;
     int width, height, format;
     uint64_t sequence;
@@ -199,7 +200,7 @@ static const char *resolve_tuned_option(const GCRetro *s, const char *key) {
     const int p = s->performance_profile; /* 0=Performance, 1=Balanced, 2=Quality */
 
     /* ---- NDS (DeSmuME) ---- */
-    if (!strcmp(key, "desmume_screens_layout")) return g_landscape ? "left/right" : "top/bottom";
+    if (!strcmp(key, "desmume_screens_layout")) return "top/bottom";
     if (!strcmp(key, "desmume_cpu_mode")) return jit ? "jit" : "interpreter";
     if (!strcmp(key, "desmume_pointer_type")) return "touch";
     if (!strcmp(key, "desmume_frameskip")) return p == 0 ? "1" : "0";
@@ -406,8 +407,29 @@ static bool environment(unsigned command, void *arg) {
             return true;
         }
         case 31: *(const char **)arg = active->save; return true;
-        case 32: active->timing = ((const struct AVInfo *)arg)->timing; return true;
-        case 37: return true; /* SET_GEOMETRY */
+        case 32: {
+            const struct AVInfo *av = (const struct AVInfo *)arg;
+            if (av) {
+                active->timing = av->timing;
+                if (av->geometry.aspect > 0.1f && av->geometry.aspect < 10.0f) {
+                    active->aspect_ratio = av->geometry.aspect;
+                } else if (av->geometry.width > 0 && av->geometry.height > 0) {
+                    active->aspect_ratio = (float)av->geometry.width / (float)av->geometry.height;
+                }
+            }
+            return true;
+        }
+        case 37: { /* SET_GEOMETRY */
+            const struct Geometry *geo = (const struct Geometry *)arg;
+            if (geo) {
+                if (geo->aspect > 0.1f && geo->aspect < 10.0f) {
+                    active->aspect_ratio = geo->aspect;
+                } else if (geo->width > 0 && geo->height > 0) {
+                    active->aspect_ratio = (float)geo->width / (float)geo->height;
+                }
+            }
+            return true;
+        }
         case 39: *(unsigned *)arg = 12; return true;  /* GET_LANGUAGE: simplified Chinese */
         case 52: *(unsigned *)arg = 2; return true;   /* GET_CORE_OPTIONS_VERSION */
         case 55: return true; /* SET_CORE_OPTIONS_DISPLAY */
@@ -620,6 +642,11 @@ GCRetro *gc_retro_open(const char *core, const char *rom, const char *system, co
     struct AVInfo av = {0};
     ((void (*)(struct AVInfo *))fn[4])(&av);
     s->timing = av.timing;
+    if (av.geometry.aspect > 0.1f && av.geometry.aspect < 10.0f) {
+        s->aspect_ratio = av.geometry.aspect;
+    } else if (av.geometry.width > 0 && av.geometry.height > 0) {
+        s->aspect_ratio = (float)av.geometry.width / (float)av.geometry.height;
+    }
     void *memory = s->memory_data(0);
     size_t size = s->memory_size(0);
     FILE *file = memory && size ? fopen(s->battery, "rb") : NULL;
@@ -633,6 +660,7 @@ fail:
 
 double gc_retro_fps(GCRetro *s) { return s->timing.fps; }
 double gc_retro_sample_rate(GCRetro *s) { return s->timing.sample_rate; }
+double gc_retro_aspect_ratio(GCRetro *s) { return s ? (double)s->aspect_ratio : 0.0; }
 void gc_retro_set_analog(GCRetro *s, int16_t lx, int16_t ly, int16_t rx, int16_t ry) {
     s->axes[0] = lx; s->axes[1] = ly; s->axes[2] = rx; s->axes[3] = ry;
 }

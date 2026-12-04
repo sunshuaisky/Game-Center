@@ -17,6 +17,7 @@ const char *gc_retro_last_log_error(void);
 bool gc_retro_shutdown_requested(GCRetro *core);
 double gc_retro_fps(GCRetro *core);
 double gc_retro_sample_rate(GCRetro *core);
+double gc_retro_aspect_ratio(GCRetro *core);
 void gc_retro_set_analog(GCRetro *core, int16_t lx, int16_t ly, int16_t rx, int16_t ry);
 void gc_retro_set_pointer(GCRetro *core, int16_t x, int16_t y, bool pressed);
 void gc_retro_run(GCRetro *core, uint16_t buttons);

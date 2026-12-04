@@ -60,6 +60,302 @@ struct PhoneTactileButtonStyle: ButtonStyle {
     }
 }
 
+// MARK: - Dual-Screen Landscape Layout Engine (NDS & 3DS)
+
+enum DualScreenSource: Equatable {
+    case none
+    case nds
+    case threeDS
+
+    var topAspect: CGFloat {
+        switch self {
+        case .threeDS: 400.0 / 240.0
+        default: 256.0 / 192.0
+        }
+    }
+
+    var bottomAspect: CGFloat {
+        switch self {
+        case .threeDS: 320.0 / 240.0
+        default: 256.0 / 192.0
+        }
+    }
+
+    func uvRects(for frameSize: CGSize) -> (top: CGRect, bottom: CGRect) {
+        switch self {
+        case .nds:
+            if frameSize.height >= frameSize.width {
+                return (
+                    top: CGRect(x: 0, y: 0, width: 1, height: 0.5),
+                    bottom: CGRect(x: 0, y: 0.5, width: 1, height: 0.5)
+                )
+            } else {
+                return (
+                    top: CGRect(x: 0, y: 0, width: 0.5, height: 1),
+                    bottom: CGRect(x: 0.5, y: 0, width: 0.5, height: 1)
+                )
+            }
+        case .threeDS:
+            if frameSize.width > frameSize.height {
+                return (
+                    top: CGRect(x: 0, y: 0, width: 400.0 / 720.0, height: 1),
+                    bottom: CGRect(x: 400.0 / 720.0, y: 0, width: 320.0 / 720.0, height: 1)
+                )
+            } else {
+                return (
+                    top: CGRect(x: 0, y: 0, width: 1, height: 0.5),
+                    bottom: CGRect(x: 40.0 / 400.0, y: 0.5, width: 320.0 / 400.0, height: 0.5)
+                )
+            }
+        case .none:
+            let full = CGRect(x: 0, y: 0, width: 1, height: 1)
+            return (full, full)
+        }
+    }
+}
+
+enum DualScreenLandscapeLayout: String, CaseIterable, Identifiable {
+    case centerMain = "center_main"
+    case largeMain = "large_main"
+    case pip = "pip"
+    case sideBySide = "side_by_side"
+    case singleScreen = "single_screen"
+
+    static let defaultsKey = "phone.player.dualScreen.landscapeLayout"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .centerMain: "主屏居中"
+        case .largeMain: "主大副小"
+        case .pip: "画中画"
+        case .sideBySide: "左右并排"
+        case .singleScreen: "仅主屏"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .centerMain: "主屏居中显示，副屏缩小置于右侧"
+        case .largeMain: "主屏靠左满高，副屏紧贴右侧，利用率最高"
+        case .pip: "主屏满高居中，副屏悬浮在右下角"
+        case .sideBySide: "双屏保持原生比例等高并排"
+        case .singleScreen: "主屏满高居中，隐藏副屏（可随时交换）"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .centerMain: "rectangle.center.inset.filled"
+        case .largeMain: "sidebar.right"
+        case .pip: "pip.bottomright"
+        case .sideBySide: "rectangle.split.2x1"
+        case .singleScreen: "rectangle.inset.filled"
+        }
+    }
+}
+
+struct DualScreenQuad {
+    let dstRect: CGRect
+    let uvRect: CGRect
+    let isTouchScreen: Bool
+}
+
+enum DualScreenLayoutEngine {
+    static func computeRects(
+        layout: DualScreenLandscapeLayout,
+        primaryAspect: CGFloat,
+        secondaryAspect: CGFloat,
+        in destination: CGSize
+    ) -> (primary: CGRect, secondary: CGRect?) {
+        let w = destination.width
+        let h = destination.height
+        guard w > 1, h > 1, primaryAspect > 0, secondaryAspect > 0 else {
+            return (.zero, nil)
+        }
+        let gap = max(4, min(w, h) * 0.015)
+        let edge = max(4, min(w, h) * 0.015)
+
+        switch layout {
+        case .centerMain:
+            // Optically center the main screen while reserving a generous right-hand column
+            // (~31% width) so the secondary screen reaches ~50% height on iPhone landscape
+            // without overlapping the main screen or left virtual controls.
+            let tightGap = max(4, min(w, h) * 0.010)
+            let tightEdge = max(4, min(w, h) * 0.010)
+            let leftMargin = w * 0.165
+            let rightBudget = w * 0.31
+            let maxMainW = max(1, w - leftMargin - rightBudget - tightGap)
+            let mainH = min(h, maxMainW / primaryAspect)
+            let mainW = mainH * primaryAspect
+            let mainX = leftMargin + (maxMainW - mainW) * 0.5
+            let mainY = (h - mainH) * 0.5
+            let primary = CGRect(x: mainX, y: mainY, width: mainW, height: mainH)
+
+            let availW = max(1, (w - primary.maxX) - tightGap - tightEdge)
+            let maxSubH = min(h, mainH * 0.80)
+            let subH = min(maxSubH, availW / secondaryAspect)
+            let subW = subH * secondaryAspect
+            let subX = primary.maxX + tightGap + (availW - subW) * 0.5
+            let subY = (h - subH) * 0.5
+            let secondary = CGRect(x: subX, y: subY, width: subW, height: subH)
+            return (primary, secondary)
+
+        case .largeMain:
+            let fullPrimaryW = h * primaryAspect
+            let remW = w - fullPrimaryW - gap - edge * 2
+            let primary: CGRect
+            let secondary: CGRect
+            if remW >= w * 0.18 {
+                let pH = h
+                let pW = fullPrimaryW
+                let sH = min(h * 0.72, remW / secondaryAspect)
+                let sW = sH * secondaryAspect
+                let totalW = pW + gap + sW
+                let startX = (w - totalW) * 0.5
+                primary = CGRect(x: startX, y: 0, width: pW, height: pH)
+                secondary = CGRect(x: startX + pW + gap, y: (h - sH) * 0.5, width: sW, height: sH)
+            } else {
+                let subRatio: CGFloat = 0.55
+                let pH = min(h, (w - gap - edge * 2) / (primaryAspect + subRatio * secondaryAspect))
+                let pW = pH * primaryAspect
+                let sH = pH * subRatio
+                let sW = sH * secondaryAspect
+                let totalW = pW + gap + sW
+                let startX = (w - totalW) * 0.5
+                primary = CGRect(x: startX, y: (h - pH) * 0.5, width: pW, height: pH)
+                secondary = CGRect(x: startX + pW + gap, y: (h - sH) * 0.5, width: sW, height: sH)
+            }
+            return (primary, secondary)
+
+        case .pip:
+            let pH = min(h, w / primaryAspect)
+            let pW = pH * primaryAspect
+            let primary = CGRect(x: (w - pW) * 0.5, y: (h - pH) * 0.5, width: pW, height: pH)
+
+            let targetH = h * 0.36
+            let maxSubW = w * 0.30
+            let sH = min(targetH, maxSubW / secondaryAspect)
+            let sW = sH * secondaryAspect
+            let secondary = CGRect(x: w - sW - edge, y: h - sH - edge, width: sW, height: sH)
+            return (primary, secondary)
+
+        case .sideBySide:
+            let usableW = max(1, w - gap)
+            let sharedH = min(h, usableW / (primaryAspect + secondaryAspect))
+            let pW = sharedH * primaryAspect
+            let sW = sharedH * secondaryAspect
+            let totalW = pW + gap + sW
+            let startX = (w - totalW) * 0.5
+            let startY = (h - sharedH) * 0.5
+            let primary = CGRect(x: startX, y: startY, width: pW, height: sharedH)
+            let secondary = CGRect(x: startX + pW + gap, y: startY, width: sW, height: sharedH)
+            return (primary, secondary)
+
+        case .singleScreen:
+            let pH = min(h, w / primaryAspect)
+            let pW = pH * primaryAspect
+            let primary = CGRect(x: (w - pW) * 0.5, y: (h - pH) * 0.5, width: pW, height: pH)
+            return (primary, nil)
+        }
+    }
+
+    static func computeQuads(
+        source: DualScreenSource,
+        layout: DualScreenLandscapeLayout,
+        swapScreens: Bool,
+        frameSize: CGSize,
+        in destination: CGSize
+    ) -> [DualScreenQuad] {
+        let uvs = source.uvRects(for: frameSize)
+        let primaryAspect = swapScreens ? source.bottomAspect : source.topAspect
+        let secondaryAspect = swapScreens ? source.topAspect : source.bottomAspect
+        let primaryUV = swapScreens ? uvs.bottom : uvs.top
+        let secondaryUV = swapScreens ? uvs.top : uvs.bottom
+
+        let rects = computeRects(
+            layout: layout,
+            primaryAspect: primaryAspect,
+            secondaryAspect: secondaryAspect,
+            in: destination
+        )
+        var quads: [DualScreenQuad] = [
+            DualScreenQuad(dstRect: rects.primary, uvRect: primaryUV, isTouchScreen: swapScreens)
+        ]
+        if let secondary = rects.secondary {
+            quads.append(DualScreenQuad(dstRect: secondary, uvRect: secondaryUV, isTouchScreen: !swapScreens))
+        }
+        return quads
+    }
+}
+
+struct DualScreenLandscapeLayoutPicker: View {
+    @Binding var layoutRawValue: String
+    @Binding var swapScreens: Bool
+
+    private var currentLayout: DualScreenLandscapeLayout {
+        DualScreenLandscapeLayout(rawValue: layoutRawValue) ?? .centerMain
+    }
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 8),
+        GridItem(.flexible(), spacing: 8)
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("横屏双屏布局")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.74))
+                Spacer()
+                Text(currentLayout.title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+
+            LazyVGrid(columns: columns, spacing: 8) {
+                ForEach(DualScreenLandscapeLayout.allCases) { option in
+                    let selected = option == currentLayout
+                    Button {
+                        layoutRawValue = option.rawValue
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: option.icon)
+                                .font(.system(size: 12, weight: .semibold))
+                            Text(option.title)
+                                .font(.system(size: 12, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(selected ? Color(white: 0.06) : .white.opacity(0.86))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 34)
+                        .background(
+                            selected ? Color(white: 0.94) : Color.white.opacity(0.08),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(selected ? Color.clear : Color.white.opacity(0.12), lineWidth: 0.75)
+                        )
+                    }
+                    .buttonStyle(PhoneTactileButtonStyle(pressedScale: 0.96))
+                }
+            }
+
+            Text(currentLayout.subtitle)
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.48))
+
+            Toggle("交换主副屏（下屏为主）", isOn: $swapScreens)
+                .font(.system(size: 13, weight: .medium))
+                .tint(.white)
+                .padding(.top, 2)
+        }
+    }
+}
+
 /// Zero-allocation Metal (`CAMetalLayer` + persistent `MTLTexture`) frame host for Libretro cores.
 /// Uploads frames directly from the core worker queue onto the GPU without allocating `Data` or
 /// `CGImage` per frame and without blocking the main thread / touch controls.
@@ -69,9 +365,18 @@ final class RetroScreenUIView: UIView {
     var onPointer: ((CGFloat, CGFloat, Bool) -> Void)?
     private var activeTouch: UITouch?
 
+    private struct QuadUniforms {
+        var dstRect: SIMD4<Float>
+        var uvRect: SIMD4<Float>
+    }
+
     private var lock = os_unfair_lock()
     private var frameSize: CGSize = .zero
+    private var displayAspectRatio: CGFloat = 0
     private var fillDrawable = false
+    private var dualScreenSource: DualScreenSource = .none
+    private var dualScreenLayout: DualScreenLandscapeLayout = .centerMain
+    private var swapDualScreens = false
     private var drawableBounds: CGSize = .zero
     private var lastSmooth = false
 
@@ -94,26 +399,27 @@ final class RetroScreenUIView: UIView {
     private static let shaderSource = """
     #include <metal_stdlib>
     using namespace metal;
+    struct QuadUniforms {
+        float4 dstRect; // left, top, right, bottom in [0, 1] screen space
+        float4 uvRect;  // left, top, right, bottom in [0, 1] texture space
+    };
     struct VertexOut {
         float4 pos [[position]];
         float2 uv;
     };
-    vertex VertexOut gc_retro_vs(uint vid [[vertex_id]], constant float2 &scale [[buffer(0)]]) {
-        constexpr float2 pos[4] = {
-            float2(-1.0, -1.0),
-            float2( 1.0, -1.0),
-            float2(-1.0,  1.0),
-            float2( 1.0,  1.0)
-        };
-        constexpr float2 uv[4] = {
+    vertex VertexOut gc_retro_vs(uint vid [[vertex_id]], constant QuadUniforms &u [[buffer(0)]]) {
+        constexpr float2 corner[4] = {
             float2(0.0, 1.0),
             float2(1.0, 1.0),
             float2(0.0, 0.0),
             float2(1.0, 0.0)
         };
+        float2 c = corner[vid];
+        float nx = mix(u.dstRect.x, u.dstRect.z, c.x) * 2.0 - 1.0;
+        float ny = 1.0 - mix(u.dstRect.y, u.dstRect.w, c.y) * 2.0;
         VertexOut out;
-        out.pos = float4(pos[vid] * scale, 0.0, 1.0);
-        out.uv = uv[vid];
+        out.pos = float4(nx, ny, 0.0, 1.0);
+        out.uv = float2(mix(u.uvRect.x, u.uvRect.z, c.x), mix(u.uvRect.y, u.uvRect.w, c.y));
         return out;
     }
     fragment float4 gc_retro_fs(VertexOut in [[stage_in]],
@@ -190,8 +496,27 @@ final class RetroScreenUIView: UIView {
         os_unfair_lock_lock(&lock)
         let changed = fillDrawable != fill
         fillDrawable = fill
+        let hasTexture = (texture != nil)
+        let smooth = lastSmooth
         os_unfair_lock_unlock(&lock)
-        if changed { fallbackLayer.contentsGravity = fill ? .resize : .resizeAspect }
+        if changed {
+            fallbackLayer.contentsGravity = fill ? .resize : .resizeAspect
+            if hasTexture { presentCurrentTexture(smooth: smooth) }
+        }
+    }
+
+    func setDualScreenConfig(source: DualScreenSource, layout: DualScreenLandscapeLayout, swap: Bool) {
+        os_unfair_lock_lock(&lock)
+        let changed = dualScreenSource != source || dualScreenLayout != layout || swapDualScreens != swap
+        dualScreenSource = source
+        dualScreenLayout = layout
+        swapDualScreens = swap
+        let hasTexture = (texture != nil)
+        let smooth = lastSmooth
+        os_unfair_lock_unlock(&lock)
+        if changed && hasTexture {
+            presentCurrentTexture(smooth: smooth)
+        }
     }
 
     override func layoutSubviews() {
@@ -217,7 +542,7 @@ final class RetroScreenUIView: UIView {
     }
 
     /// Thread-safe zero-allocation GPU upload and present from the core worker queue.
-    func update(pixels: UnsafeRawPointer, width: Int, height: Int, smooth: Bool) {
+    func update(pixels: UnsafeRawPointer, width: Int, height: Int, aspectRatio: CGFloat = 0, smooth: Bool) {
         guard width > 0, height > 0 else { return }
         if let device, metalLayer != nil, pipelineState != nil, commandQueue != nil {
             os_unfair_lock_lock(&lock)
@@ -241,6 +566,7 @@ final class RetroScreenUIView: UIView {
                 )
             }
             frameSize = CGSize(width: width, height: height)
+            displayAspectRatio = aspectRatio
             lastSmooth = smooth
             os_unfair_lock_unlock(&lock)
             presentCurrentTexture(smooth: smooth)
@@ -269,7 +595,11 @@ final class RetroScreenUIView: UIView {
         os_unfair_lock_lock(&lock)
         let tex = texture
         let srcSize = frameSize
+        let aspect = displayAspectRatio
         let fill = fillDrawable
+        let dualSource = dualScreenSource
+        let dualLayout = dualScreenLayout
+        let dualSwap = swapDualScreens
         let dstSize = drawableBounds
         os_unfair_lock_unlock(&lock)
 
@@ -281,8 +611,20 @@ final class RetroScreenUIView: UIView {
                   let cmd = queue.makeCommandBuffer() else { return }
 
             let destination = CGSize(width: drawable.texture.width, height: drawable.texture.height)
-            let rect = Self.videoRect(source: srcSize, destination: destination, fill: fill)
-            var scale = SIMD2<Float>(Float(rect.width / destination.width), Float(rect.height / destination.height))
+            let quads: [DualScreenQuad]
+            if dualSource != .none && destination.width > destination.height {
+                quads = DualScreenLayoutEngine.computeQuads(
+                    source: dualSource,
+                    layout: dualLayout,
+                    swapScreens: dualSwap,
+                    frameSize: srcSize,
+                    in: destination
+                )
+            } else {
+                let targetAspect = dualSource == .none ? aspect : 0
+                let rect = Self.videoRect(source: srcSize, destination: destination, fill: fill, aspectRatio: targetAspect)
+                quads = [DualScreenQuad(dstRect: rect, uvRect: CGRect(x: 0, y: 0, width: 1, height: 1), isTouchScreen: true)]
+            }
 
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = drawable.texture
@@ -292,10 +634,28 @@ final class RetroScreenUIView: UIView {
 
             guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
             enc.setRenderPipelineState(pipeline)
-            enc.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
             enc.setFragmentTexture(tex, index: 0)
             enc.setFragmentSamplerState(sampler, index: 0)
-            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            let invW = Float(1.0 / destination.width)
+            let invH = Float(1.0 / destination.height)
+            for quad in quads where quad.dstRect.width > 0.5 && quad.dstRect.height > 0.5 {
+                var uniforms = QuadUniforms(
+                    dstRect: SIMD4<Float>(
+                        Float(quad.dstRect.minX) * invW,
+                        Float(quad.dstRect.minY) * invH,
+                        Float(quad.dstRect.maxX) * invW,
+                        Float(quad.dstRect.maxY) * invH
+                    ),
+                    uvRect: SIMD4<Float>(
+                        Float(quad.uvRect.minX),
+                        Float(quad.uvRect.minY),
+                        Float(quad.uvRect.maxX),
+                        Float(quad.uvRect.maxY)
+                    )
+                )
+                enc.setVertexBytes(&uniforms, length: MemoryLayout<QuadUniforms>.stride, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            }
             enc.endEncoding()
             cmd.present(drawable)
             cmd.commit()
@@ -309,11 +669,18 @@ final class RetroScreenUIView: UIView {
         fallbackLayer.contents = image
     }
 
-    private static func videoRect(source: CGSize, destination: CGSize, fill: Bool) -> CGRect {
+    private static func videoRect(source: CGSize, destination: CGSize, fill: Bool, aspectRatio: CGFloat = 0) -> CGRect {
         if fill { return CGRect(origin: .zero, size: destination) }
-        let scale = min(destination.width / source.width, destination.height / source.height)
-        let width = source.width * scale
-        let height = source.height * scale
+        let aspect = (aspectRatio > 0.1 && aspectRatio < 10.0) ? aspectRatio : (source.width / source.height)
+        let width: CGFloat
+        let height: CGFloat
+        if destination.width / destination.height > aspect {
+            height = destination.height
+            width = height * aspect
+        } else {
+            width = destination.width
+            height = width / aspect
+        }
         return CGRect(x: (destination.width - width) / 2, y: (destination.height - height) / 2,
                       width: width, height: height)
     }
@@ -321,7 +688,11 @@ final class RetroScreenUIView: UIView {
     private func report(_ touch: UITouch, pressed: Bool) {
         os_unfair_lock_lock(&lock)
         let size = frameSize
+        let aspect = displayAspectRatio
         let fill = fillDrawable
+        let dualSource = dualScreenSource
+        let dualLayout = dualScreenLayout
+        let dualSwap = swapDualScreens
         os_unfair_lock_unlock(&lock)
         guard pressed, size.width > 0, size.height > 0,
               bounds.width > 0, bounds.height > 0 else {
@@ -329,7 +700,30 @@ final class RetroScreenUIView: UIView {
             return
         }
         let point = touch.location(in: self)
-        let rect = Self.videoRect(source: size, destination: bounds.size, fill: fill)
+        if dualSource != .none && bounds.width > bounds.height {
+            let quads = DualScreenLayoutEngine.computeQuads(
+                source: dualSource,
+                layout: dualLayout,
+                swapScreens: dualSwap,
+                frameSize: size,
+                in: bounds.size
+            )
+            // Check in reverse draw order so overlapping PiP wins hit-testing.
+            for quad in quads.reversed() where quad.isTouchScreen {
+                if quad.dstRect.contains(point), quad.dstRect.width > 0, quad.dstRect.height > 0 {
+                    let lx = (point.x - quad.dstRect.minX) / quad.dstRect.width
+                    let ly = (point.y - quad.dstRect.minY) / quad.dstRect.height
+                    let fx = quad.uvRect.minX + lx * quad.uvRect.width
+                    let fy = quad.uvRect.minY + ly * quad.uvRect.height
+                    onPointer?(fx, fy, true)
+                    return
+                }
+            }
+            onPointer?(0, 0, false)
+            return
+        }
+        let targetAspect = dualSource == .none ? aspect : 0
+        let rect = Self.videoRect(source: size, destination: bounds.size, fill: fill, aspectRatio: targetAspect)
         let x = (point.x - rect.minX) / rect.width
         let y = (point.y - rect.minY) / rect.height
         onPointer?(x, y, (0...1).contains(x) && (0...1).contains(y))
@@ -362,8 +756,15 @@ final class RetroScreenUIView: UIView {
 struct RetroScreenView: UIViewRepresentable {
     let view: RetroScreenUIView
     let fillsPlayer: Bool
+    var dualScreenSource: DualScreenSource = .none
+    var dualScreenLayout: DualScreenLandscapeLayout = .centerMain
+    var swapDualScreens: Bool = false
+
     func makeUIView(context: Context) -> RetroScreenUIView { view }
-    func updateUIView(_ uiView: RetroScreenUIView, context: Context) { uiView.setFillsPlayer(fillsPlayer) }
+    func updateUIView(_ uiView: RetroScreenUIView, context: Context) {
+        uiView.setFillsPlayer(fillsPlayer)
+        uiView.setDualScreenConfig(source: dualScreenSource, layout: dualScreenLayout, swap: swapDualScreens)
+    }
 }
 
 // MARK: - Single Multi-Touch Virtual Button
@@ -951,6 +1352,9 @@ struct PlayerPauseOverlay<ExtraContent: View>: View {
     let onExit: () -> Void
     @ViewBuilder let extraContent: () -> ExtraContent
     @State private var confirmingExit = false
+    @State private var scrollContentHeight: CGFloat = 0
+    @State private var headerHeight: CGFloat = 0
+    @State private var footerHeight: CGFloat = 0
 
     init(
         title: String,
@@ -978,6 +1382,12 @@ struct PlayerPauseOverlay<ExtraContent: View>: View {
 
     var body: some View {
         GeometryReader { geometry in
+            let verticalMargin: CGFloat = geometry.size.width > geometry.size.height ? 32 : 80
+            let availableHeight = max(0, geometry.size.height - verticalMargin)
+            let chromeHeight = headerHeight + footerHeight + 64
+            let measuredHeight = scrollContentHeight > 0 && headerHeight > 0 && footerHeight > 0
+                ? min(availableHeight, chromeHeight + scrollContentHeight)
+                : nil
             ZStack {
                 Color.black.opacity(0.64)
                     .ignoresSafeArea()
@@ -1008,6 +1418,7 @@ struct PlayerPauseOverlay<ExtraContent: View>: View {
                         .buttonStyle(PhoneTactileButtonStyle(pressedScale: 0.92))
                         .disabled(isExiting)
                     }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { headerHeight = $0 }
 
                     ScrollView(.vertical, showsIndicators: true) {
                         VStack(alignment: .leading, spacing: 12) {
@@ -1040,7 +1451,17 @@ struct PlayerPauseOverlay<ExtraContent: View>: View {
                         .padding(14)
                         .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.10), lineWidth: 0.75))
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.size.height
+                        } action: { height in
+                            if height > 0, abs(scrollContentHeight - height) > 0.5 {
+                                scrollContentHeight = height
+                            }
+                        }
                     }
+                    .frame(height: scrollContentHeight > 0 && headerHeight > 0 && footerHeight > 0
+                           ? min(scrollContentHeight, max(0, availableHeight - chromeHeight))
+                           : nil)
                     .scrollBounceBehavior(.basedOnSize)
 
                     VStack(spacing: 9) {
@@ -1069,10 +1490,11 @@ struct PlayerPauseOverlay<ExtraContent: View>: View {
                         .buttonStyle(PhoneTactileButtonStyle())
                         .disabled(isExiting)
                     }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0 }
                 }
                 .padding(20)
-                .frame(width: min(360, max(0, geometry.size.width - 32)),
-                       height: max(0, geometry.size.height - 32))
+                .frame(width: min(360, max(0, geometry.size.width - 32)))
+                .frame(height: measuredHeight)
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
                 .background(Color(white: 0.08).opacity(0.76), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Color.white.opacity(0.16), lineWidth: 0.75))

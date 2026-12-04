@@ -142,6 +142,8 @@ private final class ThreeDSSession: NSObject, ObservableObject {
     private var lastCStick: (Float, Float) = (0, 0)
     private var topRectPoints: CGRect = .zero
     private var bottomRectPoints: CGRect = .zero
+    private var landscapeLayout: DualScreenLandscapeLayout = .centerMain
+    private var swapScreens = false
 
     static var isAvailable: Bool {
         GCThreeDSBridge.isFrameworkAvailable()
@@ -185,7 +187,7 @@ private final class ThreeDSSession: NSObject, ObservableObject {
             clock = performanceMode == 0 ? 15 : (performanceMode == 1 ? 20 : 25)
         }
         let defaults = UserDefaults.standard
-        let useCustomLayout = topRectPoints.width > 1 && bottomRectPoints.width > 1
+        let useCustomLayout = topRectPoints.width > 1 || bottomRectPoints.width > 1
         let settings: [String: Any] = [
             "ManicEMU.cpuJIT": jit,
             "ManicEMU.cpuClockPercentage": clock,
@@ -234,6 +236,20 @@ private final class ThreeDSSession: NSObject, ObservableObject {
         }
     }
 
+    func setLandscapeLayout(_ layout: DualScreenLandscapeLayout, swap: Bool) {
+        landscapeLayout = layout
+        swapScreens = swap
+        guard metalView.bounds.width > 1, metalView.bounds.height > 1 else { return }
+        computeDualScreenLayout(size: metalView.bounds.size)
+        writeCustomLayout()
+        if let core = citraCore, booted, !closing, core.running() {
+            UserDefaults.standard.set(topRectPoints.width > 1 || bottomRectPoints.width > 1, forKey: "ManicEMU.customLayout")
+            UserDefaults.standard.synchronize()
+            core.updateSettings(withAdvancedMode: false)
+            core.orientationChange(currentOrientation(), metalView: metalView)
+        }
+    }
+
     private func computeDualScreenLayout(size: CGSize) {
         // Citra.framework stores EmulationWindow_Vulkan window_width/height directly from
         // allocateMetalLayer:withSize: (UIKit points), and CustomFrameLayout + touchBeganAtPoint
@@ -243,10 +259,23 @@ private final class ThreeDSSession: NSObject, ObservableObject {
         guard w > 1, h > 1 else { return }
         let isLandscape = w > h
         if isLandscape {
-            // Share the full height and scale both screens equally along each axis.
-            let topWidth = (w * 400 / (400 + 320)).rounded()
-            topRectPoints = CGRect(x: 0, y: 0, width: topWidth, height: h)
-            bottomRectPoints = CGRect(x: topWidth, y: 0, width: w - topWidth, height: h)
+            let primaryAspect: CGFloat = swapScreens ? (320.0 / 240.0) : (400.0 / 240.0)
+            let secondaryAspect: CGFloat = swapScreens ? (400.0 / 240.0) : (320.0 / 240.0)
+            let rects = DualScreenLayoutEngine.computeRects(
+                layout: landscapeLayout,
+                primaryAspect: primaryAspect,
+                secondaryAspect: secondaryAspect,
+                in: size
+            )
+            let primary = rects.primary.integral
+            let secondary = (rects.secondary ?? .zero).integral
+            if swapScreens {
+                bottomRectPoints = primary
+                topRectPoints = secondary
+            } else {
+                topRectPoints = primary
+                bottomRectPoints = secondary
+            }
         } else {
             // 3DS Portrait: 5:3 top screen stacked cleanly above 4:3 bottom touch screen.
             let gap = round(h * 0.012)
@@ -263,7 +292,7 @@ private final class ThreeDSSession: NSObject, ObservableObject {
     }
 
     private func writeCustomLayout(defaults: UserDefaults = .standard) {
-        guard topRectPoints.width > 1, bottomRectPoints.width > 1 else { return }
+        guard topRectPoints.width > 1 || bottomRectPoints.width > 1 else { return }
         defaults.set(Double(topRectPoints.minX), forKey: "ManicEMU.customTopLeft")
         defaults.set(Double(topRectPoints.minY), forKey: "ManicEMU.customTopTop")
         defaults.set(Double(topRectPoints.maxX), forKey: "ManicEMU.customTopRight")
@@ -356,7 +385,7 @@ private final class ThreeDSSession: NSObject, ObservableObject {
                     let work = DispatchWorkItem { [weak self] in
                         guard let self, !self.closing, core.running() else { return }
                         self.writeCustomLayout()
-                        UserDefaults.standard.set(self.topRectPoints.width > 1 && self.bottomRectPoints.width > 1, forKey: "ManicEMU.customLayout")
+                        UserDefaults.standard.set(self.topRectPoints.width > 1 || self.bottomRectPoints.width > 1, forKey: "ManicEMU.customLayout")
                         UserDefaults.standard.synchronize()
                         core.updateSettings(withAdvancedMode: false)
                         core.orientationChange(self.currentOrientation(), metalView: self.metalView)
@@ -550,6 +579,8 @@ struct ThreeDSPlayer: View {
     @AppStorage(TouchPadHaptics.defaultsKey) private var hapticsEnabled = true
     @AppStorage("phone.player.3ds.performanceMode") private var performanceMode = 0
     @AppStorage("phone.player.3ds.resolution") private var resolutionFactor = 1
+    @AppStorage(DualScreenLandscapeLayout.defaultsKey) private var landscapeLayoutRaw = DualScreenLandscapeLayout.centerMain.rawValue
+    @State private var swapDualScreens = false
 
     let rom: PhoneLibrary.ROM
     let library: PhoneLibrary
@@ -775,6 +806,13 @@ struct ThreeDSPlayer: View {
                             }
                             .pickerStyle(.segmented)
                         }
+                        if wide {
+                            Divider().overlay(Color.white.opacity(0.08))
+                            DualScreenLandscapeLayoutPicker(
+                                layoutRawValue: $landscapeLayoutRaw,
+                                swapScreens: $swapDualScreens
+                            )
+                        }
                     }
                     .transition(.opacity)
                 }
@@ -788,7 +826,17 @@ struct ThreeDSPlayer: View {
         .interactiveDismissDisabled()
         .task {
             syncControllerState()
+            let layout = DualScreenLandscapeLayout(rawValue: landscapeLayoutRaw) ?? .centerMain
+            session.setLandscapeLayout(layout, swap: swapDualScreens)
             session.start(rom: rom, library: library, performanceMode: performanceMode, resolutionFactor: resolutionFactor)
+        }
+        .onChange(of: landscapeLayoutRaw) { _, raw in
+            let layout = DualScreenLandscapeLayout(rawValue: raw) ?? .centerMain
+            session.setLandscapeLayout(layout, swap: swapDualScreens)
+        }
+        .onChange(of: swapDualScreens) { _, swap in
+            let layout = DualScreenLandscapeLayout(rawValue: landscapeLayoutRaw) ?? .centerMain
+            session.setLandscapeLayout(layout, swap: swap)
         }
         .onChange(of: performanceMode) { _, mode in
             session.applySettings(performanceMode: mode, resolutionFactor: resolutionFactor)

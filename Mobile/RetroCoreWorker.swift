@@ -74,7 +74,7 @@ final class RetroCoreWorker: @unchecked Sendable {
         pointer: (Int16, Int16, Bool),
         save: Bool,
         smoothVideo: Bool,
-        presentFrame: (UnsafeRawPointer, Int, Int, Bool) -> Void,
+        presentFrame: (UnsafeRawPointer, Int, Int, CGFloat, Bool) -> Void,
         consumeAudio: (UnsafePointer<Int16>, Int) -> Void
     ) -> Output {
         guard let core else {
@@ -99,7 +99,8 @@ final class RetroCoreWorker: @unchecked Sendable {
         var presented = false
         if let frame = gc_retro_frame(core, &width, &height, &serial),
            serial != sequence, width > 0, height > 0 {
-            presentFrame(frame, Int(width), Int(height), smoothVideo)
+            let aspect = CGFloat(gc_retro_aspect_ratio(core))
+            presentFrame(frame, Int(width), Int(height), aspect, smoothVideo)
             sequence = serial
             presented = true
         }

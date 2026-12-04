@@ -17,8 +17,21 @@ struct RetroPlayer: View {
     @AppStorage(TouchPadHaptics.defaultsKey) private var hapticsEnabled = true
     @AppStorage("phone.player.performanceMode") private var performanceMode = 0
     @AppStorage("phone.player.3ds.layout") private var threeDSLayout = "default"
+    @AppStorage(DualScreenLandscapeLayout.defaultsKey) private var dualScreenLandscapeLayout = DualScreenLandscapeLayout.centerMain.rawValue
+    @State private var swapDualScreens = false
     let rom: PhoneLibrary.ROM
     let library: PhoneLibrary
+
+    private var dualScreenSource: DualScreenSource {
+        switch rom.platform.id {
+        case "nds": .nds
+        case "threeDS": .threeDS
+        default: .none
+        }
+    }
+    private var activeLandscapeLayout: DualScreenLandscapeLayout {
+        DualScreenLandscapeLayout(rawValue: dualScreenLandscapeLayout) ?? .centerMain
+    }
 
     private var isPlayStation: Bool { ["psp", "ps1", "ps2"].contains(rom.platform.id) }
     private var isTwoButton: Bool { ["gb", "gbc", "gba", "famicom"].contains(rom.platform.id) }
@@ -239,6 +252,13 @@ struct RetroPlayer: View {
                                 .pickerStyle(.segmented)
                             }
                         }
+                        if dualScreenSource != .none && wide {
+                            Divider().overlay(Color.white.opacity(0.08))
+                            DualScreenLandscapeLayoutPicker(
+                                layoutRawValue: $dualScreenLandscapeLayout,
+                                swapScreens: $swapDualScreens
+                            )
+                        }
                         if rom.platform.id == "threeDS" && !wide {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("3DS 双屏布局（Azahar）")
@@ -310,7 +330,13 @@ struct RetroPlayer: View {
 
     private func screenArea(landscape: Bool) -> some View {
         ZStack {
-            RetroScreenView(view: session.screenView, fillsPlayer: landscape)
+            RetroScreenView(
+                view: session.screenView,
+                fillsPlayer: false,
+                dualScreenSource: dualScreenSource,
+                dualScreenLayout: activeLandscapeLayout,
+                swapDualScreens: swapDualScreens
+            )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: landscape ? 0 : 12, style: .continuous))
             if !session.hasFrame {
@@ -838,8 +864,8 @@ private final class RetroSession: NSObject, ObservableObject {
                 pointer: snapshot.pointer,
                 save: save,
                 smoothVideo: smoothVideo,
-                presentFrame: { pixels, width, height, smooth in
-                    screenView.update(pixels: pixels, width: width, height: height, smooth: smooth)
+                presentFrame: { pixels, width, height, aspect, smooth in
+                    screenView.update(pixels: pixels, width: width, height: height, aspectRatio: aspect, smooth: smooth)
                 },
                 consumeAudio: { samples, frames in
                     audioSink.enqueue(interleaved: samples, frames: frames)
