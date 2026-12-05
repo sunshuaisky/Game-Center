@@ -447,6 +447,8 @@ private struct LibraryView: View {
             if let library {
                 if rom.platform.runtime == "cemu" {
                     WiiUPlayer(rom: rom, library: library)
+                } else if rom.platform.runtime == "rpcs3" {
+                    PS3Player(rom: rom, library: library)
                 } else if rom.platform.runtime == "vita3k" {
                     VitaPlayer(rom: rom, library: library)
                 } else {
@@ -1679,7 +1681,7 @@ private struct LibraryView: View {
         switch entry {
         case let .rom(rom, _):
             source = rom.url
-            titleID = nil
+            titleID = rom.platform.runtime == "rpcs3" ? MobileLibraryFormat.ps3TitleID(rom.url) : nil
         case let .console(game):
             source = library?.switchRoot.appendingPathComponent(game.id)
             titleID = MetadataRefreshPolicy.normalizedSwitchTitleID(game.id)

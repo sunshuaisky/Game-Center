@@ -17,7 +17,7 @@ struct IOSCoreDescriptor: Identifiable, Hashable {
 
 enum IOSCoreCatalog {
     // iOS availability is independent of the desktop emulator catalog.
-    static let supportedPlatforms: Set<GamePlatform> = [.gb, .gbc, .gba, .nds, .threeDS, .psp, .psv, .ps1, .wiiu, .wii, .ps2]
+    static let supportedPlatforms: Set<GamePlatform> = [.gb, .gbc, .gba, .nds, .threeDS, .psp, .psv, .ps1, .wiiu, .wii, .ps2, .ps3]
 
     static let descriptors: [IOSCoreDescriptor] = [
         .init(platform: .gb, displayName: "Gambatte", moduleName: "gambatte_libretro_ios.dylib", requiresJIT: false, sourceURL: URL(string: "https://github.com/libretro/gambatte-libretro")!),
@@ -29,6 +29,7 @@ enum IOSCoreCatalog {
         .init(platform: .psv, displayName: "Vita3K / Veeb", moduleName: "Vita3KCore", requiresJIT: true, sourceURL: URL(string: "https://github.com/veebteam/Veeb")!),
         .init(platform: .wiiu, displayName: "Cemu / MuffinEMU", moduleName: "Cemu", requiresJIT: false, sourceURL: URL(string: "https://github.com/MuffinEMU/Muffin-EMU/tree/v11.8")!),
         .init(platform: .wii, displayName: "Dolphin", moduleName: "dolphin_libretro.dylib", requiresJIT: false, sourceURL: URL(string: "https://github.com/libretro/dolphin")!),
+        .init(platform: .ps3, displayName: "RPCS3", moduleName: "RPCS3Core", requiresJIT: false, sourceURL: URL(string: "https://github.com/XITRIX/RPCS3-iOS-Releases")!),
         .init(platform: .ps2, displayName: "PCSX2 / PCEE2", moduleName: "pcee2_libretro.dylib", requiresJIT: false, sourceURL: URL(string: "https://github.com/WizzardSK/pcee2-libretro")!),
         .init(platform: .famicom, displayName: "FCEUmm", moduleName: "fceumm_libretro_ios.dylib", requiresJIT: false, sourceURL: URL(string: "https://github.com/libretro/libretro-fceumm")!),
         .init(platform: .superFamicom, displayName: "Snes9x", moduleName: "snes9x_libretro_ios.dylib", requiresJIT: false, sourceURL: URL(string: "https://github.com/libretro/snes9x")!),
@@ -53,6 +54,7 @@ enum IOSCoreCatalog {
         case .n64: (folder, extensions) = ("n64", ["n64", "v64", "z64", "ndd"])
         case .megaDrive: (folder, extensions) = ("md", ["md", "gen", "smd", "bin"])
         case .wii: (folder, extensions) = ("wii", ["iso", "wbfs", "rvz", "gcz", "ciso", "wad", "dol", "elf"])
+        case .ps3: (folder, extensions) = ("ps3", ["iso", "pkg", "zip"])
         case .ps2: (folder, extensions) = ("ps2", ["iso", "chd", "cso", "bin", "gz", "elf"])
         case .wiiu: (folder, extensions) = ("wiiu", ["wua", "wux", "wud", "rpx", "wuhb"])
         case .ps1: (folder, extensions) = ("ps1", ["cue", "ccd", "img", "chd", "m3u", "pbp", "iso", "bin"])
@@ -66,9 +68,10 @@ enum IOSCoreCatalog {
                         .psv: "Vita3K / Veeb 原生 Vulkan(MoltenVK) 核心，支持 JIT 与无 JIT 解释器自动回退、VPK/ZIP/PKG/文件夹与前/后触控。",
                         .ps1: "软件渲染与解释执行，标准 BIOS 已随应用内置。",
                         .wii: "Vulkan 硬件渲染与缓存解释器，性能取决于设备和游戏。",
+                        .ps3: "RPCS3 原生 Vulkan(MoltenVK) 核心，支持 JIT 加速与无 JIT 解释器自动回退，支持 ISO/PKG/ZIP 与游戏目录，首次运行需准备 PS3UPDAT.PUP 固件。",
                         .ps2: "Metal 硬件渲染 + Zeta 风格无 JIT 降频/跳帧/MTVU 加速，支持暂停菜单切换流畅/均衡/画质。",
                         .wiiu: "Cemu / MuffinEMU 原生 Metal 渲染（已修复黑帧闪烁），无 JIT 自动回退解释器，支持暂停菜单性能调优与 TV/GamePad/双屏切换。"
                      ][core.platform],
-                     runtime: [.wiiu: "cemu", .psv: "vita3k"][core.platform])
+                     runtime: [.wiiu: "cemu", .psv: "vita3k", .ps3: "rpcs3"][core.platform])
     }
 }

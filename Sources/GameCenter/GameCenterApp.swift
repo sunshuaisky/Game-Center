@@ -29,10 +29,45 @@ struct GameCenterApp: App {
     @StateObject private var library = GameLibrary()
     @AppStorage("appLanguage") private var languageRawValue = AppLanguage.system.rawValue
 
+    static let brandIcon: NSImage = {
+        if let url = Bundle.main.url(forResource: "GameCenter", withExtension: "icns"),
+           let image = NSImage(contentsOf: url) {
+            return image
+        }
+        let fm = FileManager.default
+        var candidates: [URL] = [
+            URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+                .appendingPathComponent("Branding/GameCenter.icns")
+        ]
+        if let executable = Bundle.main.executableURL {
+            var dir = executable.deletingLastPathComponent()
+            for _ in 0..<5 {
+                candidates.append(dir.appendingPathComponent("Branding/GameCenter.icns"))
+                dir = dir.deletingLastPathComponent()
+            }
+        }
+        candidates.append(
+            URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Branding/GameCenter.icns")
+        )
+        for candidate in candidates where fm.fileExists(atPath: candidate.path) {
+            if let image = NSImage(contentsOf: candidate) {
+                return image
+            }
+        }
+        return NSApplication.shared.applicationIconImage
+    }()
+
     init() {
         // SwiftPM's debug executable is not wrapped in an .app bundle, so opt in to
-        // a regular foreground policy to make its SwiftUI window visible in dev runs.
+        // a regular foreground policy and load Branding/GameCenter.icns for dev runs.
         NSApplication.shared.setActivationPolicy(.regular)
+        if Bundle.main.bundleURL.pathExtension != "app" {
+            NSApplication.shared.applicationIconImage = Self.brandIcon
+        }
     }
 
     private var language: AppLanguage {
@@ -50,6 +85,9 @@ struct GameCenterApp: App {
             .environment(\.locale, language.locale)
             .frame(minWidth: 1000, minHeight: 650)
             .onAppear {
+                if Bundle.main.bundleURL.pathExtension != "app" {
+                    NSApp.applicationIconImage = Self.brandIcon
+                }
                 NSApp.activate(ignoringOtherApps: true)
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in

@@ -6,7 +6,7 @@
 
 ## 核心特性
 
-- **双端统一游戏库**：macOS 端支持 **14 个平台**；iOS 伴侣端支持 **11 个全免 JIT 平台**（无需 StikDebug / 电脑激活，装好即玩）。
+- **双端统一游戏库**：macOS 端支持 **14 个平台**；iOS 伴侣端支持 **13 个平台**（含全免 JIT 掌机/主机以及支持 JIT 加速与无 JIT 解释器自动回退的 PS3 / PS Vita）。
 - **Mac & iOS 目录结构 1:1 一致**：两端采用完全一致的小写平台目录名与 `save/` 存档树，直接拷贝平台文件夹即可互通。
 - **全平台原生 Apple Silicon (`arm64`) 运行**：
   - macOS 端通过独立进程 `GameCenterCoreHelper` 内嵌运行 9 个 Libretro `arm64` 核心（GB / GBC / GBA / NDS / 3DS / PSP / PS1 / PS2 / Wii），零 Rosetta 依赖；Wii U / PS3 / PS Vita 集成上游原生 `arm64` 独立模拟器。
@@ -41,22 +41,24 @@
 | `switch` | Nintendo Switch | S2Arm / NXNative | 游戏镜像及构建后的 `.app` |
 | `mac` | macOS 原生游戏 | 系统原生启动 | `.app` |
 
-### iOS 端（11 个平台，100% 免 JIT）
+### iOS 端（13 个平台）
 
 | 平台目录 | 平台 | iOS 内置核心 | 备注 |
 | --- | --- | --- | --- |
 | `gb` / `gbc` | Game Boy / Color | Gambatte (Libretro) | 免 JIT，支持虚拟多点触控与外接手柄 |
 | `gba` | Game Boy Advance | mGBA (Libretro) | 免 JIT，自动电池存档同步 |
 | `nds` | Nintendo DS | DeSmuME (Libretro) | 免 JIT，双屏触控 + 外接手柄 |
-| `3ds` | Nintendo 3DS | Azahar (Libretro) | 免 JIT，软件渲染与解释执行 |
-| `psp` | PlayStation Portable | PPSSPP (Libretro) | 免 JIT，内置 `flash0` 字体资源 |
-| `ps1` | PlayStation | SwanStation (Libretro) | 免 JIT，内置标准 BIOS (`scph5500/5501/5502`) |
-| `ps2` | PlayStation 2 | PCEE2 (PCSX2 Libretro) | 免 JIT，软件渲染 + 解释执行，内置 BIOS |
+| `3ds` | Nintendo 3DS | Azahar (Libretro) | 免 JIT，Vulkan 硬件渲染 + ARM 快速解释器 |
+| `psp` | PlayStation Portable | PPSSPP (Libretro) | 免 JIT，Vulkan 硬件渲染 + 内置 `flash0` 字体资源 |
+| `psv` | PlayStation Vita | Vita3K / Veeb (原生) | 支持 JIT 与无 JIT 解释器自动回退，支持 VPK/ZIP/PKG/目录 |
+| `ps1` | PlayStation | PCSX-ReARMed (Libretro) | 免 JIT，内置标准 BIOS (`scph5500/5501/5502`) |
+| `ps2` | PlayStation 2 | PCEE2 (PCSX2 Libretro) | 免 JIT，Metal 渲染 + 解释执行，内置 BIOS |
+| `ps3` | PlayStation 3 | RPCS3 iOS v0.12 (原生) | 支持 JIT 加速与无 JIT 解释器自动回退，支持 ISO/PKG/ZIP/游戏目录 |
 | `wii` | Nintendo Wii | Dolphin (Libretro) | 免 JIT，内置 Dolphin `Sys` 资源 |
 | `wiiu` | Nintendo Wii U | Cemu (`MuffinEMU` Metal) | 免 JIT，原生 Metal + MoltenVK 渲染，支持导入 `keys.txt` |
 | `switch` | Nintendo Switch | S2Arm / NXNative 共享宿主 | 导入 macOS 端生成的 `.gcimport` 游戏包 |
 
-> 注：iOS 端不内置需要 JIT 的 PS3 与 PS Vita 模拟器，保证所有 iOS 平台装好即可直接游玩；PS3 与 PS Vita 请在 macOS 端游玩。更多 iOS 细节见 [Mobile/README.md](./Mobile/README.md)。
+> 更多 iOS 安装与运行细节见 [Mobile/README.md](./Mobile/README.md)。
 
 ---
 
@@ -80,8 +82,8 @@
 │   ├── build/        # macOS Switch 构建临时目录（扫描时自动忽略）
 │   ├── cheat/        # Switch Atmosphère 金手指：cheat/<TitleID>/cheats/<BuildID>.txt
 │   └── iOS/          # macOS 导出的 iOS Switch .gcimport 包
-├── ps3/              # 仅 macOS
-├── psv/              # 仅 macOS
+├── ps3/
+├── psv/
 ├── mac/              # 仅 macOS
 └── save/             # 全平台统一持久存档目录（iCloud 同步源）
     ├── <平台>/<游戏名>/

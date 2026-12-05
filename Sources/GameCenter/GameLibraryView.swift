@@ -585,7 +585,7 @@ struct GameLibraryView: View {
                 }
                 .buttonStyle(CursorButtonStyle())
             }
-            Image(nsImage: NSApplication.shared.applicationIconImage)
+            Image(nsImage: GameCenterApp.brandIcon)
                 .renderingMode(.original).resizable().scaledToFit()
                 .frame(width: 24, height: 24).accessibilityHidden(true)
             Text("GAME CENTER")

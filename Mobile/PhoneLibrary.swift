@@ -311,13 +311,38 @@ struct PhoneLibrary {
                     try Data(contentsOf: source).write(to: switchRoot.appendingPathComponent(Format.catalog), options: .atomic)
                 } else {
                     let ext = source.pathExtension.lowercased()
-                    let resolvedPlatform: Format.Platform? = platform
-                        ?? platforms.first(where: { $0.extensions.contains(ext) })
-                        ?? platforms.first(where: { $0.runtime != nil && Format.isGameFolder(source, runtime: $0.runtime) })
-                    guard let resolvedPlatform,
-                          resolvedPlatform.extensions.contains(ext)
-                            || Format.isGameFolder(source, runtime: resolvedPlatform.runtime) else { throw Error.wrongFile }
-                    try copyROM(source, platform: resolvedPlatform)
+                    let ps3 = platforms.first { $0.runtime == "rpcs3" }
+                    if ext == "pup", let ps3,
+                       platform?.runtime == "rpcs3" || source.lastPathComponent.uppercased().contains("PS3") {
+                        let fwDir = bios.appendingPathComponent(ps3.folder, isDirectory: true)
+                        try FileManager.default.createDirectory(at: fwDir, withIntermediateDirectories: true)
+                        let dest = fwDir.appendingPathComponent("PS3UPDAT.PUP")
+                        try Data(contentsOf: source).write(to: dest, options: .atomic)
+                    } else if ["rap", "dkey", "key"].contains(ext), let ps3,
+                              platform == nil || platform?.runtime == "rpcs3" {
+                        let dir = romFolder(ps3)
+                        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                        let dest = dir.appendingPathComponent(source.lastPathComponent)
+                        if FileManager.default.fileExists(atPath: dest.path) {
+                            try FileManager.default.removeItem(at: dest)
+                        }
+                        try FileManager.default.copyItem(at: source, to: dest)
+                    } else {
+                        let autoPS3: Format.Platform? = if let ps3,
+                            Format.ps3DiscTitleID(source) != nil || Format.ps3PackageTitleID(source) != nil {
+                            ps3
+                        } else {
+                            nil
+                        }
+                        let resolvedPlatform: Format.Platform? = platform
+                            ?? autoPS3
+                            ?? platforms.first(where: { $0.extensions.contains(ext) })
+                            ?? platforms.first(where: { $0.runtime != nil && Format.isGameFolder(source, runtime: $0.runtime) })
+                        guard let resolvedPlatform,
+                              resolvedPlatform.extensions.contains(ext)
+                                || Format.isGameFolder(source, runtime: resolvedPlatform.runtime) else { throw Error.wrongFile }
+                        try copyROM(source, platform: resolvedPlatform)
+                    }
                 }
             }
         }

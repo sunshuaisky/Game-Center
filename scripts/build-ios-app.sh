@@ -48,7 +48,7 @@ nx_app="$nx_root/frontend-ios/Shell/App"
 cp "$nx_root/LICENSE" "$app/NX2Apple-LICENSE"
 cp "$nx_root/NOTICE" "$app/NX2Apple-NOTICE"
 cp "$root/Mobile/NXShellLibrary.h" "$work/DmShell-Swift.h"
-cat "$root/Mobile/RetroCore.h" "$nx_app/ShellEngine.h" "$root/Mobile/S2ArmRuntime.h" "$root/Mobile/ThreeDSBridge.h" "$root/Mobile/VitaArchive.h" > "$work/GameCenter-Bridging.h"
+cat "$root/Mobile/RetroCore.h" "$root/Mobile/PS3Core.h" "$nx_app/ShellEngine.h" "$root/Mobile/S2ArmRuntime.h" "$root/Mobile/ThreeDSBridge.h" "$root/Mobile/VitaArchive.h" > "$work/GameCenter-Bridging.h"
 printf 'GC_MOBILE_STAGE\t3\t正在编译游戏库和运行宿主\n'
 xcrun --sdk "$sdk" clang -target "$target" -isysroot "$sdk_path" -O2 \
   -Wall -Wextra -I "$root/Mobile" -c "$root/Mobile/RetroVulkanHost.c" -o "$work/RetroVulkanHost.o"
@@ -97,9 +97,11 @@ xcrun --sdk "$sdk" clang -target "$target" -isysroot "$sdk_path" -fobjc-arc -O2 
   -c "$root/Mobile/S2ArmRuntime.m" -o "$work/S2ArmRuntime.o"
 xcrun --sdk "$sdk" clang -target "$target" -isysroot "$sdk_path" -fobjc-arc -O2 -I "$root/Mobile" \
   -c "$root/Mobile/ThreeDSBridge.m" -o "$work/ThreeDSBridge.o"
+xcrun --sdk "$sdk" clang -target "$target" -isysroot "$sdk_path" -fobjc-arc -O2 -I "$root/Mobile" \
+  -c "$root/Mobile/PS3Core.m" -o "$work/PS3Core.o"
 xcrun --sdk "$sdk" swiftc -target "$target" -sdk "$sdk_path" -O -parse-as-library "${swift_flags[@]}" \
   -import-objc-header "$work/GameCenter-Bridging.h" \
-  "$root/Sources/GameCenter/GameMetadataPlatform.swift" "$root/Sources/GameCenter/GameTitleMatcher.swift" "$root/Sources/GameCenter/MetadataRefreshPolicy.swift" "$root/Sources/GameCenter/GameMetadataService.swift" "$root/Sources/GameCenterSaveSupport/GameSaveLayout.swift" "$root/Sources/GameCenter/MobileLibraryFormat.swift" "$root/Sources/GameCenter/CloudSaveSyncView.swift" "$root/Sources/GameCenter/CloudSaveDirectorySync.swift" "$root/Sources/GameCenter/CloudSaveLocation.swift" "$root"/Mobile/*.swift "$work/RetroCore.o" "$work/RetroVulkanHost.o" "$work/NXShellMain.o" "$work/S2ArmRuntime.o" "$work/ThreeDSBridge.o" \
+  "$root/Sources/GameCenter/GameMetadataPlatform.swift" "$root/Sources/GameCenter/GameTitleMatcher.swift" "$root/Sources/GameCenter/MetadataRefreshPolicy.swift" "$root/Sources/GameCenter/GameMetadataService.swift" "$root/Sources/GameCenterSaveSupport/GameSaveLayout.swift" "$root/Sources/GameCenter/MobileLibraryFormat.swift" "$root/Sources/GameCenter/CloudSaveSyncView.swift" "$root/Sources/GameCenter/CloudSaveDirectorySync.swift" "$root/Sources/GameCenter/CloudSaveLocation.swift" "$root"/Mobile/*.swift "$work/RetroCore.o" "$work/RetroVulkanHost.o" "$work/NXShellMain.o" "$work/S2ArmRuntime.o" "$work/ThreeDSBridge.o" "$work/PS3Core.o" \
   -larchive -o "$binary"
 
 printf 'GC_MOBILE_STAGE\t4\t正在准备 iOS 模拟器核心，首次生成需要下载\n'
@@ -206,17 +208,22 @@ PYPS1
   if [[ -d "$system_files/PSVFirmware" ]]; then
     ditto "$system_files/PSVFirmware" "$app/CoreAssets/PSV"
   fi
+  if [[ -d "$system_files/PS3Firmware" ]]; then
+    ditto "$system_files/PS3Firmware" "$app/CoreAssets/ps3"
+  elif [[ -d "$system_files/PS3" ]]; then
+    ditto "$system_files/PS3" "$app/CoreAssets/ps3"
+  fi
   native_runtimes=$(/usr/bin/python3 - "$request/platforms.json" <<'PYNATIVE'
 import json, sys
 platforms = json.load(open(sys.argv[1]))
-wanted = {p["runtime"] for p in platforms if p.get("runtime") in {"cemu", "vita3k"}}
+wanted = {p["runtime"] for p in platforms if p.get("runtime") in {"cemu", "vita3k", "rpcs3"}}
 if any(p.get("id") == "threeDS" for p in platforms):
     wanted.add("manic-azahar")
 if any(p.get("id") == "psp" for p in platforms):
     wanted.add("manic-ppsspp")
 # Stage manic-azahar/manic-ppsspp before cemu so MuffinEMU's newer MoltenVK 1.4.3 wins cleanly
 # (required by Vita3KCore and Cemu Vulkan, and ABI-compatible with Azahar/PPSSPP).
-order = ["manic-azahar", "manic-ppsspp", "cemu", "vita3k"]
+order = ["manic-azahar", "manic-ppsspp", "cemu", "vita3k", "rpcs3"]
 print(",".join(r for r in order if r in wanted))
 PYNATIVE
 )
