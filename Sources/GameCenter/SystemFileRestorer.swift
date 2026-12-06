@@ -8,11 +8,15 @@ import Foundation
 /// Only missing files are written during automatic seeding; explicit user imports
 /// update the managed Game Center store and synchronize each emulator's folder.
 enum SystemFileRestorer {
+    static let didUpdateSystemFilesNotification = Notification.Name("GameCenter.SystemFilesDidUpdate")
+    static let switchProdKeysBookmarkDefaultsKey = "GameCenter.SwitchBuild.prodKeysBookmark"
+
     enum ConsoleTarget: String, CaseIterable, Identifiable, Sendable {
         case ps1
         case ps2
         case ps3
         case psv
+        case switchKeys
 
         var id: String { rawValue }
 
@@ -22,6 +26,7 @@ enum SystemFileRestorer {
             case .ps2: "PlayStation 2 (PS2)"
             case .ps3: "PlayStation 3 (PS3)"
             case .psv: "PlayStation Vita (PSV)"
+            case .switchKeys: "Nintendo Switch"
             }
         }
 
@@ -31,6 +36,7 @@ enum SystemFileRestorer {
             case .ps2: "PS2"
             case .ps3: "PS3"
             case .psv: "PSV"
+            case .switchKeys: "Switch"
             }
         }
 
@@ -38,6 +44,15 @@ enum SystemFileRestorer {
             switch self {
             case .ps1, .ps2: "导入 BIOS…"
             case .ps3, .psv: "导入固件 (.PUP)…"
+            case .switchKeys: "导入密钥…"
+            }
+        }
+
+        var panelTitle: String {
+            switch self {
+            case .ps1, .ps2: "导入 \(title) BIOS"
+            case .ps3, .psv: "导入 \(title) 系统固件"
+            case .switchKeys: "导入 \(title) 主机密钥 (prod.keys)"
             }
         }
 
@@ -47,6 +62,7 @@ enum SystemFileRestorer {
             case .ps2: "支持选择 PS2 BIOS 文件（.bin / .rom0 / .nvm / .mec）或整个 BIOS 文件夹"
             case .ps3: "支持选择官方系统固件 PS3UPDAT.PUP，或已提取的 dev_flash 文件夹"
             case .psv: "支持选择系统固件 PSVUPDAT.PUP 与字体包 PSP2UPDAT.PUP（可多选），或固件目录"
+            case .switchKeys: "支持选择主机密钥 prod.keys（可附带 title.keys）或包含密钥的文件夹"
             }
         }
     }
@@ -89,8 +105,18 @@ enum SystemFileRestorer {
         case .ps2: "PS2BIOS"
         case .ps3: "PS3Firmware"
         case .psv: "PSVFirmware"
+        case .switchKeys: "SwitchKeys"
         }
         return managedRoot(support: support).appendingPathComponent(sub, isDirectory: true)
+    }
+
+    static func managedSwitchProdKeysURL(support: URL = applicationSupport()) -> URL {
+        managedFolder(for: .switchKeys, support: support).appendingPathComponent("prod.keys")
+    }
+
+    static func resolvedSwitchProdKeysURL(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL? {
+        let url = managedSwitchProdKeysURL(support: applicationSupport(home: home))
+        return countValidSwitchKeyEntries(in: url) > 0 ? url : nil
     }
 
     static func restoreIfNeeded(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
@@ -115,9 +141,8 @@ enum SystemFileRestorer {
             let dirs = [
                 managed,
                 support.appendingPathComponent("Game Center/CoreSystem/ps1", isDirectory: true),
-                support.appendingPathComponent("DuckStation/bios", isDirectory: true),
-                bundled("PS1BIOS")
-            ].compactMap { $0 }
+                support.appendingPathComponent("DuckStation/bios", isDirectory: true)
+            ]
             var names = Set<String>()
             for dir in dirs {
                 for file in biosFiles(in: dir) {
@@ -147,9 +172,8 @@ enum SystemFileRestorer {
             let dirs = [
                 managed,
                 support.appendingPathComponent("PCSX2/bios", isDirectory: true),
-                support.appendingPathComponent("Game Center/CoreSystem/ps2/pcsx2/bios", isDirectory: true),
-                bundled("PS2BIOS")
-            ].compactMap { $0 }
+                support.appendingPathComponent("Game Center/CoreSystem/ps2/pcsx2/bios", isDirectory: true)
+            ]
             var mainBins = 0
             var totalFiles = 0
             var seenNames = Set<String>()
@@ -183,9 +207,7 @@ enum SystemFileRestorer {
         case .ps3:
             let rpcs3Flash = support.appendingPathComponent("rpcs3/dev_flash", isDirectory: true)
             let managedFlash = managed.appendingPathComponent("dev_flash", isDirectory: true)
-            let bundledFlash = bundled("PS3Firmware/dev_flash")
-            let activeFlash = [rpcs3Flash, managedFlash, bundledFlash]
-                .compactMap { $0 }
+            let activeFlash = [rpcs3Flash, managedFlash]
                 .first { hasValidPS3Flash($0) }
             let stagedPUP = findPUPFiles(in: managed).first
 
@@ -224,7 +246,6 @@ enum SystemFileRestorer {
             let vitaFS = support.appendingPathComponent("Vita3K/Vita3K/fs", isDirectory: true)
             let hasMacVS0 = nonEmptyDirectory(vitaFS.appendingPathComponent("vs0"))
             let hasManagedVS0 = nonEmptyDirectory(managed.appendingPathComponent("vs0"))
-                || (bundled("PSVFirmware").map { nonEmptyDirectory($0.appendingPathComponent("vs0")) } ?? false)
             let hasFont = nonEmptyDirectory(vitaFS.appendingPathComponent("pd0"))
                 || nonEmptyDirectory(managed.appendingPathComponent("pd0"))
             let pups = findPUPFiles(in: managed)
@@ -256,6 +277,28 @@ enum SystemFileRestorer {
                 detail: target.expectedHint,
                 managedDirectory: managed
             )
+
+        case .switchKeys:
+            let prodKeys = managed.appendingPathComponent("prod.keys")
+            let keyCount = countValidSwitchKeyEntries(in: prodKeys)
+            if keyCount > 0 {
+                let hasTitleKeys = countValidSwitchKeyEntries(in: managed.appendingPathComponent("title.keys")) > 0
+                let extra = hasTitleKeys ? " + title.keys" : ""
+                return StatusSnapshot(
+                    target: .switchKeys,
+                    ready: true,
+                    summary: "已就绪 · prod.keys\(extra)（共 \(keyCount) 项密钥）",
+                    detail: "构建 Switch 游戏（macOS / iOS）时将默认自动选用该密钥，无需再次手动选择。",
+                    managedDirectory: managed
+                )
+            }
+            return StatusSnapshot(
+                target: .switchKeys,
+                ready: false,
+                summary: "未导入 prod.keys",
+                detail: target.expectedHint,
+                managedDirectory: managed
+            )
         }
     }
 
@@ -278,16 +321,23 @@ enum SystemFileRestorer {
             }
         }
 
+        let message: String
         switch target {
         case .ps1:
-            return try importPS1BIOS(urls, support: support)
+            message = try importPS1BIOS(urls, support: support)
         case .ps2:
-            return try importPS2BIOS(urls, support: support)
+            message = try importPS2BIOS(urls, support: support)
         case .ps3:
-            return try importPS3Firmware(urls, support: support)
+            message = try importPS3Firmware(urls, support: support)
         case .psv:
-            return try importPSVFirmware(urls, support: support)
+            message = try importPSVFirmware(urls, support: support)
+        case .switchKeys:
+            message = try importSwitchKeys(urls, support: support, isDefaultHome: home.standardizedFileURL == FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL)
         }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: didUpdateSystemFilesNotification, object: target)
+        }
+        return message
     }
 
     private static func importPS1BIOS(_ urls: [URL], support: URL) throws -> String {
@@ -476,6 +526,60 @@ enum SystemFileRestorer {
         return "已保存 \(names)，生成 iOS App 时会自动打包内置；Mac 端首次运行 PSV 游戏时自动完成安装。"
     }
 
+    private static func importSwitchKeys(_ urls: [URL], support: URL, isDefaultHome: Bool) throws -> String {
+        let fm = FileManager.default
+        let files = collectFiles(from: urls, maxDepth: 2).filter { url in
+            let lower = url.lastPathComponent.lowercased()
+            let ext = url.pathExtension.lowercased()
+            return ext == "keys" || lower == "prod.keys.txt" || lower == "title.keys.txt" || lower.hasSuffix(".keys.txt")
+        }
+        guard !files.isEmpty else {
+            throw ImportError("请选择有效的 Switch 主机密钥文件（如 prod.keys）。")
+        }
+
+        let titleCandidates = files.filter { $0.lastPathComponent.lowercased().hasPrefix("title.keys") }
+        let prodCandidates = files.filter { !$0.lastPathComponent.lowercased().hasPrefix("title.keys") }
+        guard !prodCandidates.isEmpty else {
+            throw ImportError("所选文件仅包含 title.keys，请选择主机密钥 prod.keys（可同时多选 prod.keys 与 title.keys）。")
+        }
+
+        let sortedProd = prodCandidates.sorted { lhs, rhs in
+            let lExact = lhs.lastPathComponent.lowercased() == "prod.keys"
+            let rExact = rhs.lastPathComponent.lowercased() == "prod.keys"
+            if lExact != rExact { return lExact }
+            return lhs.lastPathComponent < rhs.lastPathComponent
+        }
+        guard let chosenProd = sortedProd.first(where: { countValidSwitchKeyEntries(in: $0) > 0 }) else {
+            throw ImportError("所选文件不是有效的 Switch prod.keys 密钥文本（未检测到有效的十六进制密钥条目）。")
+        }
+        let keyCount = countValidSwitchKeyEntries(in: chosenProd)
+
+        let managed = managedFolder(for: .switchKeys, support: support)
+        try fm.createDirectory(at: managed, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        let destProd = managed.appendingPathComponent("prod.keys")
+        let prodData = try Data(contentsOf: chosenProd)
+        try prodData.write(to: destProd, options: .atomic)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destProd.path)
+
+        var importedTitleKeys = false
+        if let chosenTitle = titleCandidates.first(where: { countValidSwitchKeyEntries(in: $0) > 0 }),
+           let titleData = try? Data(contentsOf: chosenTitle) {
+            let destTitle = managed.appendingPathComponent("title.keys")
+            try? titleData.write(to: destTitle, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destTitle.path)
+            importedTitleKeys = true
+        }
+
+        if isDefaultHome {
+            // Clear any legacy per-view bookmark override so SwitchBuildView defaults directly to the managed prod.keys.
+            UserDefaults.standard.removeObject(forKey: switchProdKeysBookmarkDefaultsKey)
+        }
+
+        let suffix = importedTitleKeys ? "（含 title.keys）" : ""
+        return "Switch 主机密钥 prod.keys\(suffix) 导入成功（共 \(keyCount) 项密钥），构建 Switch 游戏时将默认自动使用。"
+    }
+
     // MARK: - Emulator Preparation & Launch Hooks
 
     static func preparePS2BIOS(support: URL) {
@@ -485,7 +589,6 @@ enum SystemFileRestorer {
         let ini = root.appendingPathComponent("inis/PCSX2.ini")
         let configured = resolved(MacGameSaveStorage.iniValue(at: ini, section: "Folders", key: "Bios") ?? "bios", base: root)
 
-        _ = seedBIOS(from: bundled("PS2BIOS"), into: pcsx2Managed)
         _ = seedBIOS(from: managedStore, into: pcsx2Managed)
         if !holdsFiles(configured) && holdsFiles(pcsx2Managed) {
             try? MacGameSaveStorage.setINI(at: ini, section: "Folders", key: "Bios", value: pcsx2Managed.path)
@@ -503,7 +606,6 @@ enum SystemFileRestorer {
         let ini = root.appendingPathComponent("settings.ini")
         let configured = resolved(MacGameSaveStorage.iniValue(at: ini, section: "BIOS", key: "SearchDirectory") ?? "bios", base: root)
 
-        _ = seedBIOS(from: bundled("PS1BIOS"), into: duckManaged)
         _ = seedBIOS(from: managedStore, into: duckManaged)
         if !holdsFiles(configured) && holdsFiles(duckManaged) {
             try? MacGameSaveStorage.setINI(at: ini, section: "BIOS", key: "SearchDirectory", value: duckManaged.path)
@@ -511,7 +613,6 @@ enum SystemFileRestorer {
 
         // Also keep embedded SwanStation core system folder synchronized.
         let embeddedPS1 = support.appendingPathComponent("Game Center/CoreSystem/ps1", isDirectory: true)
-        _ = seedBIOS(from: bundled("PS1BIOS"), into: embeddedPS1)
         _ = seedBIOS(from: managedStore, into: embeddedPS1)
         _ = seedBIOS(from: duckManaged, into: embeddedPS1)
     }
@@ -525,11 +626,7 @@ enum SystemFileRestorer {
             mergeTreeMissingOnly(from: managedFlash, into: devFlash)
             return
         }
-        if let bundledFlash = bundled("PS3Firmware/dev_flash"), hasValidPS3Flash(bundledFlash) {
-            mergeTreeMissingOnly(from: bundledFlash, into: devFlash)
-            return
-        }
-        if let pup = findPUPFiles(in: managed).first ?? bundled("PS3Firmware").flatMap({ findPUPFiles(in: $0).first }) {
+        if let pup = findPUPFiles(in: managed).first {
             _ = installPS3PUPWithDesktopEmulatorIfAvailable(pup: pup, support: support)
         }
     }
@@ -537,21 +634,17 @@ enum SystemFileRestorer {
     static func preparePSVFirmware(support: URL) {
         let vitaFS = support.appendingPathComponent("Vita3K/Vita3K/fs", isDirectory: true)
         let managed = managedFolder(for: .psv, support: support)
-        if !nonEmptyDirectory(vitaFS.appendingPathComponent("vs0")) {
-            for sourceRoot in [managed, bundled("PSVFirmware")].compactMap({ $0 }) {
-                if nonEmptyDirectory(sourceRoot.appendingPathComponent("vs0")) {
-                    for partition in vitaPartitions {
-                        let src = sourceRoot.appendingPathComponent(partition, isDirectory: true)
-                        if nonEmptyDirectory(src) {
-                            mergeTreeMissingOnly(from: src, into: vitaFS.appendingPathComponent(partition, isDirectory: true))
-                        }
-                    }
-                    break
+        if !nonEmptyDirectory(vitaFS.appendingPathComponent("vs0")),
+           nonEmptyDirectory(managed.appendingPathComponent("vs0")) {
+            for partition in vitaPartitions {
+                let src = managed.appendingPathComponent(partition, isDirectory: true)
+                if nonEmptyDirectory(src) {
+                    mergeTreeMissingOnly(from: src, into: vitaFS.appendingPathComponent(partition, isDirectory: true))
                 }
             }
         }
         if !nonEmptyDirectory(vitaFS.appendingPathComponent("vs0")) {
-            let pups = findPUPFiles(in: managed) + (bundled("PSVFirmware").map { findPUPFiles(in: $0) } ?? [])
+            let pups = findPUPFiles(in: managed)
             if !pups.isEmpty {
                 _ = installPSVPUPsWithDesktopEmulatorIfAvailable(pups: pups, support: support)
             }
@@ -669,15 +762,6 @@ enum SystemFileRestorer {
 
     // MARK: - Low-Level File & Validation Utilities
 
-    private static func bundled(_ name: String) -> URL? {
-        let fm = FileManager.default
-        let candidates: [URL?] = [
-            Bundle.main.resourceURL?.appendingPathComponent("SystemFiles/\(name)", isDirectory: true),
-            URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true).appendingPathComponent("build/system-files/\(name)", isDirectory: true)
-        ]
-        return candidates.compactMap { $0 }.first { fm.fileExists(atPath: $0.path) }
-    }
-
     private static func resolved(_ value: String, base: URL) -> URL {
         value.hasPrefix("/") ? URL(fileURLWithPath: value) : base.appendingPathComponent(value)
     }
@@ -692,6 +776,38 @@ enum SystemFileRestorer {
 
     static func hasValidPS3Flash(_ flashDir: URL) -> Bool {
         FileManager.default.fileExists(atPath: flashDir.appendingPathComponent("vsh/module/vsh.self").path)
+    }
+
+    static func countValidSwitchKeyEntries(in url: URL) -> Int {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? Int,
+              size >= 16, size <= 4 * 1024 * 1024,
+              let data = try? Data(contentsOf: url),
+              !data.contains(0),
+              let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+            return 0
+        }
+        var validEntries = 0
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") || line.hasPrefix("[") {
+                continue
+            }
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = line[..<eq].trimmingCharacters(in: .whitespaces)
+            let value = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            guard !key.isEmpty,
+                  value.count >= 16,
+                  value.count.isMultiple(of: 2),
+                  key.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "." || $0 == "-" }),
+                  value.unicodeScalars.allSatisfy({
+                      ($0.value >= 48 && $0.value <= 57) || ($0.value >= 65 && $0.value <= 70) || ($0.value >= 97 && $0.value <= 102)
+                  }) else {
+                continue
+            }
+            validEntries += 1
+        }
+        return validEntries
     }
 
     private static func readPS3FirmwareVersion(in flashDir: URL) -> String? {

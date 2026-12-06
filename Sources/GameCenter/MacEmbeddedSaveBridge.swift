@@ -11,7 +11,7 @@ struct EmbeddedSaveContext: Sendable {
 }
 
 /// Bridges the embedded Libretro Helper into Game Center's canonical `save/<platform>` tree
-/// and bundled BIOS/SystemFiles, keeping backward compatibility with existing desktop saves
+/// and user-imported BIOS/SystemFiles, keeping backward compatibility with existing desktop saves
 /// and iCloud sync rules.
 enum MacEmbeddedSaveBridge {
     private static let desmumeFooterMarker = Data("|<--Snip above here to create a raw sav by excluding this DeSmuME savedata footer:".utf8)
@@ -77,7 +77,6 @@ enum MacEmbeddedSaveBridge {
             SystemFileRestorer.preparePS1BIOS(support: support)
             let managedStore = SystemFileRestorer.managedFolder(for: .ps1, support: support)
             let duckStationBIOS = support.appendingPathComponent("DuckStation/bios", isDirectory: true)
-            let bundledBIOS = Bundle.main.resourceURL?.appendingPathComponent("SystemFiles/PS1BIOS", isDirectory: true)
             let biosDir: URL
             if hasBIOSFiles(in: defaultSystemDir) {
                 biosDir = defaultSystemDir
@@ -85,8 +84,6 @@ enum MacEmbeddedSaveBridge {
                 biosDir = managedStore
             } else if hasBIOSFiles(in: duckStationBIOS) {
                 biosDir = duckStationBIOS
-            } else if let bundledBIOS, hasBIOSFiles(in: bundledBIOS) {
-                biosDir = bundledBIOS
             } else {
                 biosDir = defaultSystemDir
             }
@@ -183,7 +180,6 @@ enum MacEmbeddedSaveBridge {
 
             let managedStore = SystemFileRestorer.managedFolder(for: .ps2, support: support)
             let managedBIOS = support.appendingPathComponent("PCSX2/bios", isDirectory: true)
-            let bundledBIOS = Bundle.main.resourceURL?.appendingPathComponent("SystemFiles/PS2BIOS", isDirectory: true)
             let biosDest = pcsx2Profile.appendingPathComponent("bios", isDirectory: true)
             if !hasBIOSFiles(in: biosDest) {
                 if (try? fm.destinationOfSymbolicLink(atPath: biosDest.path)) != nil || fm.fileExists(atPath: biosDest.path) {
@@ -193,8 +189,6 @@ enum MacEmbeddedSaveBridge {
                     try? fm.createSymbolicLink(at: biosDest, withDestinationURL: managedBIOS)
                 } else if hasBIOSFiles(in: managedStore) {
                     try? fm.createSymbolicLink(at: biosDest, withDestinationURL: managedStore)
-                } else if let bundledBIOS, hasBIOSFiles(in: bundledBIOS) {
-                    try? fm.copyItem(at: bundledBIOS, to: biosDest)
                 } else {
                     try fm.createDirectory(at: biosDest, withIntermediateDirectories: true)
                 }

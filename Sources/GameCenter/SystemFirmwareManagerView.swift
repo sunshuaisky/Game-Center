@@ -15,7 +15,7 @@ struct SystemFirmwareManagerView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("系统固件与 BIOS 管理")
                         .font(.system(size: 15, weight: .semibold))
-                    Text("统一导入一次，Mac 模拟器与「生成 iOS App」打包自动共享")
+                    Text("统一导入一次，Mac 模拟器、Switch 构建与「生成 iOS App」自动共享")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
@@ -71,7 +71,7 @@ struct SystemFirmwareManagerView: View {
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(.secondary)
                             .padding(.top, 1)
-                        Text("在此处导入的 PS1 / PS2 BIOS 以及 PS3 / PS Vita 固件，会在点击顶栏「生成 iOS App」时自动随 IPA 内置，手机端安装后即可直接游玩，无需在每个模拟器里重复导入。")
+                        Text("在此处导入的 PS1 / PS2 BIOS 与 PS3 / PS Vita 固件会在「生成 iOS App」时自动随 IPA 置入；导入的 Switch prod.keys 会在构建 Switch 游戏时默认自动选用（密钥仅在本机读取，不会放进生成的应用）。")
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                             .lineSpacing(3)
@@ -82,7 +82,7 @@ struct SystemFirmwareManagerView: View {
                 .padding(20)
             }
         }
-        .frame(width: 560, height: 540)
+        .frame(width: 560, height: 620)
         .background(Color(white: 0.09))
         .preferredColorScheme(.dark)
         .onAppear {
@@ -101,7 +101,8 @@ struct SystemFirmwareManagerView: View {
                 Text(snapshot.target.shortBadge)
                     .font(.system(size: 12, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
-                    .frame(width: 44, height: 32)
+                    .padding(.horizontal, 8)
+                    .frame(minWidth: 48, minHeight: 32)
                     .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -194,7 +195,7 @@ struct SystemFirmwareManagerView: View {
         panel.allowsMultipleSelection = true
         panel.canCreateDirectories = false
         panel.prompt = "导入"
-        panel.title = "导入 \(target.title) 固件 / BIOS"
+        panel.title = target.panelTitle
         panel.message = target.expectedHint
 
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }

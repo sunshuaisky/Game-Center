@@ -159,16 +159,13 @@ PYMODULES
   if [[ -d "$core_dir/System" ]]; then
     ditto "$core_dir/System" "$app/CoreAssets"
   fi
-  # Stage BIOS and console firmware from Game Center's managed SystemFiles store,
-  # repo build/system-files, or local desktop emulators into CoreAssets/ so the
+  # Stage user-imported BIOS and console firmware from Game Center's managed
+  # SystemFiles store (or local desktop emulators) into CoreAssets/ so the
   # generated iOS IPA works out of the box without manual per-emulator imports.
-  system_files="$root/build/system-files"
-  [[ -d "$system_files" ]] || system_files="$root/../SystemFiles"
-  /usr/bin/python3 - "$system_files" "$app/CoreAssets" <<'PYSYSFILES'
+  /usr/bin/python3 - "$app/CoreAssets" <<'PYSYSFILES'
 import hashlib, os, pathlib, shutil, subprocess, sys
 
-repo_sys = pathlib.Path(sys.argv[1])
-core_assets = pathlib.Path(sys.argv[2])
+core_assets = pathlib.Path(sys.argv[1])
 support = pathlib.Path.home() / "Library/Application Support"
 gc_sys = support / "Game Center/SystemFiles"
 
@@ -194,7 +191,6 @@ ps1_canonical = {
 }
 ps1_dirs = [
     gc_sys / "PS1BIOS",
-    repo_sys / "PS1BIOS",
     support / "Game Center/CoreSystem/ps1",
     support / "DuckStation/bios",
 ]
@@ -228,7 +224,7 @@ if not ps1_written and ps1_fallback_bins:
 # 2. PS2 BIOS -> CoreAssets/ps2/pcsx2/bios/
 ps2_exts = {".bin", ".rom0", ".rom1", ".rom2", ".erom", ".mec", ".nvm"}
 ps2_dst = core_assets / "ps2/pcsx2/bios"
-explicit_ps2_dirs = [gc_sys / "PS2BIOS", repo_sys / "PS2BIOS"]
+explicit_ps2_dirs = [gc_sys / "PS2BIOS"]
 staged_ps2 = False
 for d in explicit_ps2_dirs:
     if not d.is_dir():
@@ -275,10 +271,8 @@ if not staged_ps2:
         break
 
 # 3. Wii U keys -> CoreAssets/wiiu/
-for wiiu_src in [gc_sys / "WiiU", repo_sys / "WiiU"]:
-    if wiiu_src.is_dir():
-        ditto_copy(wiiu_src, core_assets / "wiiu")
-        break
+if (gc_sys / "WiiU").is_dir():
+    ditto_copy(gc_sys / "WiiU", core_assets / "wiiu")
 cemu_keys = support / "Cemu/keys.txt"
 if cemu_keys.is_file() and not (core_assets / "wiiu/keys.txt").is_file():
     (core_assets / "wiiu").mkdir(parents=True, exist_ok=True)
@@ -287,8 +281,6 @@ if cemu_keys.is_file() and not (core_assets / "wiiu/keys.txt").is_file():
 # 4. PS3 Firmware -> CoreAssets/ps3/ (prefer pre-extracted dev_flash for 0-second phone readiness)
 ps3_flash_sources = [
     gc_sys / "PS3Firmware/dev_flash",
-    repo_sys / "PS3Firmware/dev_flash",
-    repo_sys / "PS3/dev_flash",
     support / "rpcs3/dev_flash",
 ]
 staged_ps3 = False
@@ -299,20 +291,17 @@ for flash in ps3_flash_sources:
         staged_ps3 = True
         break
 if not staged_ps3:
-    for pup_dir in [gc_sys / "PS3Firmware", repo_sys / "PS3Firmware", repo_sys / "PS3"]:
-        if not pup_dir.is_dir():
-            continue
+    pup_dir = gc_sys / "PS3Firmware"
+    if pup_dir.is_dir():
         pups = [p for p in sorted(pup_dir.iterdir()) if p.is_file() and p.suffix.lower() == ".pup" and valid_pup(p)]
         if pups:
             print("GC_MOBILE_DETAIL\t正在内嵌 PS3 固件安装包 (PS3UPDAT.PUP)", flush=True)
             (core_assets / "ps3").mkdir(parents=True, exist_ok=True)
             shutil.copy2(pups[0], core_assets / "ps3/PS3UPDAT.PUP")
-            break
 
 # 5. PS Vita Firmware -> CoreAssets/psv/ (prefer vs0/os0/pd0/sa0 partitions + any supplementary .PUP)
 psv_fs_sources = [
     gc_sys / "PSVFirmware",
-    repo_sys / "PSVFirmware",
     support / "Vita3K/Vita3K/fs",
 ]
 staged_psv_vs0 = False
@@ -331,9 +320,8 @@ for fs_root in psv_fs_sources:
                     staged_psv_pd0 = True
         break
 
-for pup_dir in [gc_sys / "PSVFirmware", repo_sys / "PSVFirmware"]:
-    if not pup_dir.is_dir():
-        continue
+pup_dir = gc_sys / "PSVFirmware"
+if pup_dir.is_dir():
     for pup in sorted(pup_dir.iterdir()):
         if not (pup.is_file() and pup.suffix.lower() == ".pup" and valid_pup(pup)):
             continue

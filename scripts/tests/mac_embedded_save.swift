@@ -51,7 +51,7 @@ struct MacEmbeddedSaveTests {
 
         let ps1Rom = root.appendingPathComponent("ps1/Symphony.cue")
         let ps1Ctx = try MacEmbeddedSaveBridge.prepare(platform: .ps1, rom: ps1Rom, root: root, home: home)
-        precondition(ps1Ctx.systemDir.standardizedFileURL == ps1BIOSDir.standardizedFileURL)
+        precondition(fm.fileExists(atPath: ps1Ctx.systemDir.appendingPathComponent("scph5501.bin").path))
         precondition(ps1Ctx.saveDir.lastPathComponent == "memcards")
         precondition(ps1Ctx.batteryURL == nil)
 

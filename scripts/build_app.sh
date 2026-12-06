@@ -45,11 +45,6 @@ if [[ -d "$ROOT_DIR/build/emulators/Emulators/S2Arm.app/Contents/Resources" ]]; 
     printf '%s\n' "$s2arm_version" > "$APP_PATH/Contents/Resources/S2ArmEngine/engine-version.txt"
   fi
 fi
-# Locally staged BIOS / firmware seeds the emulators on first run. Personal
-# backups only — a package containing them must not be redistributed.
-if [[ -d "$ROOT_DIR/build/system-files" ]]; then
-  ditto "$ROOT_DIR/build/system-files" "$APP_PATH/Contents/Resources/SystemFiles"
-fi
 for directory in ThirdPartyLicenses ThirdPartySource; do
   mkdir -p "$APP_PATH/Contents/Resources/$directory"
   for entry in "$ROOT_DIR/build/emulators/$directory/"*; do

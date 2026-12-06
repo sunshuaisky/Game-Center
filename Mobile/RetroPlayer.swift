@@ -708,8 +708,8 @@ private final class RetroSession: NSObject, ObservableObject {
                     self.audioSink.start(sampleRate: info.sampleRate)
                 case let .failure(err):
                     let instructions: [String: String] = [
-                        "ps1": "应用已内置标准 PS1 BIOS（scph5500/5501/5502）；如仍无法启动，请检查光盘镜像（.cue/.bin/.chd/.pbp）是否完整。",
-                        "ps2": "应用已内置 PS2 BIOS 并启用 Metal 渲染/解释器；如仍无法启动，请确认 ISO/CHD 文件完整。"
+                        "ps1": "请确认已在 Mac 端「设置 → 固件与 BIOS 管理」导入 PS1 BIOS 后打包，或将 scph5500/5501/5502.bin 放入「文件 → Game Center → BIOS/ps1/」；若已导入，请检查光盘镜像（.cue/.bin/.chd/.pbp）是否完整。",
+                        "ps2": "请确认已在 Mac 端「设置 → 固件与 BIOS 管理」导入 PS2 BIOS 后打包，或将 PS2 BIOS 放入「文件 → Game Center → BIOS/ps2/pcsx2/bios/」；若已导入，请确认 ISO/CHD 文件完整。"
                     ]
                     self.error = instructions[rom.platform.id].map { err.localizedDescription + "\n" + $0 } ?? err.localizedDescription
                 }
@@ -885,7 +885,7 @@ private final class RetroSession: NSObject, ObservableObject {
                 if output.shutdownRequested {
                     let detail = output.lastLogError.map { "（\($0)）" } ?? ""
                     let hint = self.platformID == "ps2"
-                        ? "\n应用已内置 PS2 BIOS 并启用 Metal 渲染/解释器；如仍无法启动，请确认 ISO/CHD 文件完整。"
+                        ? "\n请确认已在 Mac 端「设置 → 固件与 BIOS 管理」导入 PS2 BIOS（或放入 BIOS/ps2/pcsx2/bios/），并检查 ISO/CHD 文件是否完整。"
                         : ""
                     self.stop()
                     self.error = "核心运行异常退出\(detail)\(hint)"

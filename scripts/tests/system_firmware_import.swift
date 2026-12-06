@@ -18,7 +18,12 @@ enum SystemFirmwareImportTests {
 
         let support = SystemFileRestorer.applicationSupport(home: fakeHome)
 
-        // Initially all 4 targets should be unready in an empty fake home (unless repo build/system-files exists).
+        // Initially all 5 targets must be unready in an empty fake home (nothing built into code/bundle).
+        assert(SystemFileRestorer.allStatuses(home: fakeHome).count == 5, "Expected 5 console targets")
+        for snapshot in SystemFileRestorer.allStatuses(home: fakeHome) {
+            assert(!snapshot.ready, "\(snapshot.target.rawValue) must start unready before user import")
+        }
+        assert(SystemFileRestorer.resolvedSwitchProdKeysURL(home: fakeHome) == nil)
         // 1. Test PS1 BIOS import & propagation
         let ps1Bin = staging.appendingPathComponent("SCPH5501.BIN")
         try Data(repeating: 0xAA, count: 512 * 1024).write(to: ps1Bin)
@@ -68,6 +73,44 @@ enum SystemFirmwareImportTests {
         assert(SystemFileRestorer.status(for: .psv, support: support).ready, "PSV should be ready after PUP import")
         assert(fm.fileExists(atPath: psvManaged.appendingPathComponent("PSVUPDAT.PUP").path))
         assert(fm.fileExists(atPath: psvManaged.appendingPathComponent("PSP2UPDAT.PUP").path))
+
+        // 5. Test Switch prod.keys validation, rejection of invalid/title-only files, and default resolution
+        let badKeys = staging.appendingPathComponent("broken.keys")
+        try Data("not a valid switch key file".utf8).write(to: badKeys)
+        var rejectedInvalidKeys = false
+        do {
+            _ = try SystemFileRestorer.importItems([badKeys], for: .switchKeys, home: fakeHome)
+        } catch {
+            rejectedInvalidKeys = true
+        }
+        assert(rejectedInvalidKeys, "Invalid Switch keys file must be rejected")
+
+        let titleOnly = staging.appendingPathComponent("title.keys")
+        try Data("01000000000100000000000000000004 = 00112233445566778899aabbccddeeff\n".utf8).write(to: titleOnly)
+        var rejectedTitleOnly = false
+        do {
+            _ = try SystemFileRestorer.importItems([titleOnly], for: .switchKeys, home: fakeHome)
+        } catch {
+            rejectedTitleOnly = true
+        }
+        assert(rejectedTitleOnly, "title.keys alone must be rejected without prod.keys")
+
+        let prodKeysInput = staging.appendingPathComponent("prod.keys")
+        let prodKeysContent = """
+        # Switch prod.keys test fixture
+        aes_kek_generation_source = 4d870986c45d20722fba1053da92e8a9
+        master_key_00 = c2caaff089b9aed55694876055271c7d
+        header_key = aea2518a6e541a062f028492372377b1db80960947260679480c9c6b8c4e1802
+        """
+        try Data(prodKeysContent.utf8).write(to: prodKeysInput)
+        _ = try SystemFileRestorer.importItems([prodKeysInput, titleOnly], for: .switchKeys, home: fakeHome)
+        let switchStatus = SystemFileRestorer.status(for: .switchKeys, support: support)
+        assert(switchStatus.ready, "Switch keys should be ready after prod.keys import")
+        assert(switchStatus.summary.contains("3 项密钥"), "Should report 3 valid keys in prod.keys")
+        let resolvedKeys = SystemFileRestorer.resolvedSwitchProdKeysURL(home: fakeHome)
+        assert(resolvedKeys?.lastPathComponent == "prod.keys", "resolvedSwitchProdKeysURL should return managed prod.keys")
+        assert(fm.fileExists(atPath: SystemFileRestorer.managedFolder(for: .switchKeys, support: support).appendingPathComponent("title.keys").path),
+               "Supplementary title.keys should also be staged alongside prod.keys")
 
         print("system_firmware_import tests passed")
     }

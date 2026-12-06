@@ -208,7 +208,7 @@ final class SwitchBuildSession: ObservableObject {
 }
 
 struct SwitchBuildView: View {
-    private static let prodKeysBookmarkKey = "GameCenter.SwitchBuild.prodKeysBookmark"
+    private static let prodKeysBookmarkKey = SystemFileRestorer.switchProdKeysBookmarkDefaultsKey
     private static let preferredBuildMethodKey = "GameCenter.SwitchBuild.preferredMethod"
     private static let preferredBuildTargetKey = "GameCenter.SwitchBuild.preferredTarget"
     private static let preferredBuildTargetsKey = "GameCenter.SwitchBuild.preferredTargets"
@@ -289,6 +289,23 @@ struct SwitchBuildView: View {
         return sourceURL.lastPathComponent
     }
 
+    private var isUsingManagedKeys: Bool {
+        guard let keysURL, let managed = SystemFileRestorer.resolvedSwitchProdKeysURL() else { return false }
+        return keysURL.standardizedFileURL == managed.standardizedFileURL
+    }
+
+    private var keysDisplayValue: String {
+        if isSwitch2 && keysURL == nil {
+            return "Switch 2 NUP 不需要密钥"
+        }
+        if let keysURL {
+            return isUsingManagedKeys
+                ? "\(keysURL.lastPathComponent)（已从固件与 BIOS 管理导入）"
+                : keysURL.lastPathComponent
+        }
+        return keysNeedReselect ? "已保存的密钥找不到，请重新选择" : "可在「固件与 BIOS 管理」导入，或在此选择 prod.keys"
+    }
+
     private var dlcDescription: String {
         guard !dlcURLs.isEmpty else { return "未选择（可选，可多选）" }
         let names = dlcURLs.prefix(2).map(\.lastPathComponent).joined(separator: "、")
@@ -311,7 +328,7 @@ struct SwitchBuildView: View {
         }
         if !showingProgress && !buildCanStart {
             if sourceURL == nil { return "请先选择游戏本体文件或原始游戏文件夹" }
-            if !isSwitch2 && keysURL == nil { return "请先选择主机密钥 prod.keys" }
+            if !isSwitch2 && keysURL == nil { return "请先在「固件与 BIOS 管理」导入或在上方选择主机密钥 prod.keys" }
             if targets.isEmpty { return "请至少选择一个目标平台" }
             if targets.contains(.iOS), method == .s2arm, s2ArmOptimizeDevice, selectedDevice == nil {
                 return "请在 iOS 构建选项中选择目标机型"
@@ -416,6 +433,9 @@ struct SwitchBuildView: View {
         .onChange(of: gameFolderURL) { _, _ in
             updateCachedSourceAttributes()
         }
+        .onReceive(NotificationCenter.default.publisher(for: SystemFileRestorer.didUpdateSystemFilesNotification)) { _ in
+            restoreSavedKeys()
+        }
         .onDisappear {
             titleLookupTask?.cancel()
             titleLookupTask = nil
@@ -461,8 +481,8 @@ struct SwitchBuildView: View {
                         if let selected = chooseGameSource() { selectGameSource(selected) }
                     }
                     rowDivider
-                    fileRow(title: "主机密钥 prod.keys", value: keysURL?.lastPathComponent ?? (isSwitch2 ? "Switch 2 NUP 不需要密钥" : (keysNeedReselect ? "已保存的密钥找不到，请重新选择" : "选择你自己的 prod.keys")), button: keysURL == nil ? "选择…" : "更换…", showsClear: keysURL != nil, clear: clearSavedKeys) {
-                        if let selectedKeys = chooseKeys() { saveKeysBookmark(for: selectedKeys) }
+                    fileRow(title: "主机密钥 prod.keys", value: keysDisplayValue, button: keysURL == nil ? "选择…" : "更换…", showsClear: keysURL != nil && !isUsingManagedKeys, clear: clearSavedKeys) {
+                        if let selectedKeys = chooseKeys() { applySelectedKeys(selectedKeys) }
                     }
                     if !isSwitch2 {
                         Text("密钥只在本机读取，不会上传，也不会放进生成的应用。")
@@ -1391,27 +1411,50 @@ struct SwitchBuildView: View {
     }
 
     private func restoreSavedKeys() {
-        guard let bookmark = UserDefaults.standard.data(forKey: Self.prodKeysBookmarkKey) else { return }
-        do {
-            var stale = false
-            let url: URL
+        var hadInvalidBookmark = false
+        if let bookmark = UserDefaults.standard.data(forKey: Self.prodKeysBookmarkKey) {
             do {
-                url = try URL(resolvingBookmarkData: bookmark, options: [.withSecurityScope], relativeTo: nil, bookmarkDataIsStale: &stale)
+                var stale = false
+                let url: URL
+                do {
+                    url = try URL(resolvingBookmarkData: bookmark, options: [.withSecurityScope], relativeTo: nil, bookmarkDataIsStale: &stale)
+                } catch {
+                    url = try URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
+                }
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                if FileManager.default.fileExists(atPath: url.path) {
+                    keysURL = url
+                    keysNeedReselect = false
+                    if stale { saveKeysBookmark(for: url) }
+                    return
+                }
+                UserDefaults.standard.removeObject(forKey: Self.prodKeysBookmarkKey)
+                hadInvalidBookmark = true
             } catch {
-                url = try URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
+                UserDefaults.standard.removeObject(forKey: Self.prodKeysBookmarkKey)
+                hadInvalidBookmark = true
             }
-            let access = url.startAccessingSecurityScopedResource()
-            defer { if access { url.stopAccessingSecurityScopedResource() } }
-            guard FileManager.default.fileExists(atPath: url.path) else {
-                invalidateSavedKeys()
-                return
-            }
-            keysURL = url
-            keysNeedReselect = false
-            if stale { saveKeysBookmark(for: url) }
-        } catch {
-            invalidateSavedKeys()
         }
+
+        if let managed = SystemFileRestorer.resolvedSwitchProdKeysURL() {
+            keysURL = managed
+            keysNeedReselect = false
+        } else {
+            keysURL = nil
+            keysNeedReselect = hadInvalidBookmark
+        }
+    }
+
+    private func applySelectedKeys(_ url: URL) {
+        if (try? SystemFileRestorer.importItems([url], for: .switchKeys)) != nil,
+           let managed = SystemFileRestorer.resolvedSwitchProdKeysURL() {
+            keysURL = managed
+            keysNeedReselect = false
+            session.errorMessage = nil
+            return
+        }
+        saveKeysBookmark(for: url)
     }
 
     private func saveKeysBookmark(for url: URL) {
@@ -1419,8 +1462,8 @@ struct SwitchBuildView: View {
             ?? (try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil))
         guard let bookmark else {
             session.errorMessage = "无法保存密钥文件书签，请重新选择 prod.keys。"
-            keysURL = nil
-            keysNeedReselect = true
+            keysURL = SystemFileRestorer.resolvedSwitchProdKeysURL()
+            keysNeedReselect = (keysURL == nil)
             return
         }
         UserDefaults.standard.set(bookmark, forKey: Self.prodKeysBookmarkKey)
@@ -1429,15 +1472,9 @@ struct SwitchBuildView: View {
         session.errorMessage = nil
     }
 
-    private func invalidateSavedKeys() {
-        UserDefaults.standard.removeObject(forKey: Self.prodKeysBookmarkKey)
-        keysURL = nil
-        keysNeedReselect = true
-    }
-
     private func clearSavedKeys() {
         UserDefaults.standard.removeObject(forKey: Self.prodKeysBookmarkKey)
-        keysURL = nil
+        keysURL = SystemFileRestorer.resolvedSwitchProdKeysURL()
         keysNeedReselect = false
     }
 

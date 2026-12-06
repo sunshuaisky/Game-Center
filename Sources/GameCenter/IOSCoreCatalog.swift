@@ -66,7 +66,7 @@ enum IOSCoreCatalog {
                         .threeDS: "Azahar（Manic EMU Libretro Vulkan 硬件渲染 + ARM 快速解释器 FastInterp 无 JIT 加速），支持暂停菜单切换流畅/均衡/画质与双屏布局。",
                         .psp: "PPSSPP（Vulkan/MoltenVK 硬件渲染 + IR 解释器/自动 JIT），支持暂停菜单切换流畅/均衡/高画质。",
                         .psv: "Vita3K / Veeb 原生 Vulkan(MoltenVK) 核心，支持 JIT 与无 JIT 解释器自动回退、VPK/ZIP/PKG/文件夹与前/后触控。",
-                        .ps1: "软件渲染与解释执行，标准 BIOS 已随应用内置。",
+                        .ps1: "软件渲染与解释执行；在设置中导入 PS1 BIOS 后会在生成 iOS App 时自动随包置入。",
                         .wii: "Vulkan 硬件渲染与缓存解释器，性能取决于设备和游戏。",
                         .ps3: "RPCS3 原生 Vulkan(MoltenVK) 核心，支持 JIT 加速与无 JIT 解释器自动回退，支持 ISO/PKG/ZIP 与游戏目录，首次运行需准备 PS3UPDAT.PUP 固件。",
                         .ps2: "Metal 硬件渲染 + Zeta 风格无 JIT 降频/跳帧/MTVU 加速，支持暂停菜单切换流畅/均衡/画质。",

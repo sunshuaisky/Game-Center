@@ -10,13 +10,13 @@
 - **Mac & iOS 目录结构 1:1 一致**：两端采用完全一致的小写平台目录名与 `save/` 存档树，直接拷贝平台文件夹即可互通。
 - **全平台原生 Apple Silicon (`arm64`) 运行**：
   - macOS 端通过独立进程 `GameCenterCoreHelper` 内嵌运行 9 个 Libretro `arm64` 核心（GB / GBC / GBA / NDS / 3DS / PSP / PS1 / PS2 / Wii），零 Rosetta 依赖；Wii U / PS3 / PS Vita 集成上游原生 `arm64` 独立模拟器。
-  - iOS 端内嵌全套 `arm64` Libretro 核心 + Cemu (`MuffinEMU`) Metal 渲染框架 + Switch 共享运行宿主，并内置标准 BIOS 与系统资源。
+  - iOS 端内嵌全套 `arm64` Libretro 核心 + Cemu (`MuffinEMU`) / Vita3K / RPCS3 原生框架 + Switch 共享运行宿主；Mac 端导入的 BIOS 与系统固件会在构建 IPA 时自动随包置入。
 - **高清封面与背景图刮削**：接入 LaunchBox GamesDB（1080p–4K Fanart 背景图 + 官方主机盒装封面）、Steam 媒体与百科简介；始终保留本地游戏文件名作为显示标题，支持单款重抓与设置内一键全量扫描更新。
 - **全平台外接手柄支持**：
   - 支持 Xbox / PlayStation DualSense / Switch Pro / MFi 等外接手柄（`GCController` / SDL），支持热插拔检测与界面全手柄导航。
   - 针对纯十字键掌机自动开启左摇杆镜像，带独立摇杆的 3D 主机不产生重复方向输入；iOS 端提供多点触控虚拟手柄与外接手柄无缝融合。
 - **Switch 双引擎（S2Arm / NXNative）与金手指**：支持构建 macOS 原生应用与 iOS `.gcimport` 游戏包，内置 Atmosphère `.txt` 金手指管理与运行时热切换。
-- **统一固件与 BIOS 管理**：在「设置 → 固件与 BIOS 管理」中一次导入 PS1 / PS2 BIOS 与 PS3 / PS Vita 官方 `.PUP` 固件，即可自动配置本机模拟器并在「生成 iOS App」时直接内置到手机端，无需在各模拟器中逐个导入。
+- **统一固件、BIOS 与密钥管理**：在「设置 → 固件与 BIOS 管理」中一次导入 PS1 / PS2 BIOS、PS3 / PS Vita 官方 `.PUP` 固件及 Switch `prod.keys`，即可自动配置本机模拟器、在 Switch 构建时默认选用密钥，并在「生成 iOS App」时将固件与 BIOS 直接内置到手机端。
 - **统一存档 & iCloud 同步**：以 `save/<平台>/` 作为唯一持久存档根目录，按文件修改时间进行增量同步并自动保留冲突/覆盖前备份。
 - **多语言与明暗外观**：支持简体中文、English、日本語，界面自动跟随系统或手动切换浅色 / 暗黑模式。
 
@@ -52,8 +52,8 @@
 | `3ds` | Nintendo 3DS | Azahar (Libretro) | 免 JIT，Vulkan 硬件渲染 + ARM 快速解释器 |
 | `psp` | PlayStation Portable | PPSSPP (Libretro) | 免 JIT，Vulkan 硬件渲染 + 内置 `flash0` 字体资源 |
 | `psv` | PlayStation Vita | Vita3K / Veeb (原生) | 支持 JIT 与无 JIT 解释器自动回退，支持 VPK/ZIP/PKG/目录 |
-| `ps1` | PlayStation | PCSX-ReARMed (Libretro) | 免 JIT，内置标准 BIOS (`scph5500/5501/5502`) |
-| `ps2` | PlayStation 2 | PCEE2 (PCSX2 Libretro) | 免 JIT，Metal 渲染 + 解释执行，内置 BIOS |
+| `ps1` | PlayStation | PCSX-ReARMed (Libretro) | 免 JIT，支持从 Game Center 导入的 BIOS（构建 IPA 时自动随包置入） |
+| `ps2` | PlayStation 2 | PCEE2 (PCSX2 Libretro) | 免 JIT，Metal 渲染 + 解释执行，支持从 Game Center 导入的 BIOS |
 | `ps3` | PlayStation 3 | RPCS3 iOS v0.12 (原生) | 支持 JIT 加速与无 JIT 解释器自动回退，支持 ISO/PKG/ZIP/游戏目录 |
 | `wii` | Nintendo Wii | Dolphin (Libretro) | 免 JIT，内置 Dolphin `Sys` 资源 |
 | `wiiu` | Nintendo Wii U | Cemu (`MuffinEMU` Metal) | 免 JIT，原生 Metal + MoltenVK 渲染，支持导入 `keys.txt` |
@@ -114,7 +114,7 @@
 ```
 脚本会自动下载并校验各平台原生 `arm64` 核心与独立模拟器，验证无外部 Homebrew 动态库依赖后，在 `build/Game Center.app` 生成完整应用包。
 
-> 新用户可在运行应用后打开「设置 → 固件与 BIOS 管理」直接导入个人备份的 PS1 / PS2 BIOS 与 PS3 / PS Vita `.PUP` 固件（离线打包也可放入本地已忽略的 `build/system-files/`，**切勿提交到公开仓库**）。
+> 新用户安装并打开应用后，可在「设置 → 固件与 BIOS 管理」中导入个人备份的 PS1 / PS2 BIOS、PS3 / PS Vita `.PUP` 固件与 Switch `prod.keys`，应用本身不再预置任何私有 BIOS、固件或密钥。
 
 ### 3. 生成 iOS 安装包（IPA）
 - **图形界面**：打开 `build/Game Center.app`，点击顶栏「生成 iOS App」即可输出 `Game Center.ipa`（自动读取本机有效 Apple 开发证书并匹配已连接设备的签名团队）。
