@@ -43,6 +43,7 @@ struct GameLibraryView: View {
     @State private var settingsSelection = 0
     @State private var showingAppleSigning = false
     @State private var showingSaveSync = false
+    @State private var showingSystemFirmware = false
     @State private var activeSheet: GameLibrarySheet?
     @State private var buildGame: Game?
     @State private var buildSourceURL: URL?
@@ -308,6 +309,7 @@ struct GameLibraryView: View {
                     activeSheet == nil
                         && !showingAppleSigning
                         && !showingSaveSync
+                        && !showingSystemFirmware
                         && pendingRemoveGame == nil
                         && !EmbeddedPlayCoordinator.shared.hasKeyPlayWindow
                 },
@@ -376,6 +378,7 @@ struct GameLibraryView: View {
             }
         }
         .sheet(isPresented: $showingAppleSigning) { AppleSigningSettings() }
+        .sheet(isPresented: $showingSystemFirmware) { SystemFirmwareManagerView() }
         .sheet(isPresented: $showingSaveSync) {
             CloudSaveSyncView(saveRoot: {
                 guard let path = library.gameDirectoryPath else { throw CloudSaveDirectorySync.Failure("请先在设置中选择游戏目录。") }
@@ -819,7 +822,7 @@ struct GameLibraryView: View {
             Divider().opacity(0.45)
 
             VStack(alignment: .leading, spacing: 4) {
-                HoverMenuRow(isControllerFocused: isSettingsVisible && settingsSelection == settingsItemCount - 4) {
+                HoverMenuRow(isControllerFocused: isSettingsVisible && settingsSelection == settingsItemCount - 5) {
                     hideEmptyPlatforms.toggle()
                 } label: {
                     Label(
@@ -827,13 +830,19 @@ struct GameLibraryView: View {
                         systemImage: hideEmptyPlatforms ? "eye.slash" : "eye"
                     )
                 }
-                HoverMenuRow(isControllerFocused: isSettingsVisible && settingsSelection == settingsItemCount - 3) {
+                HoverMenuRow(isControllerFocused: isSettingsVisible && settingsSelection == settingsItemCount - 4) {
                     launchExternalFullscreen.toggle()
                 } label: {
                     Label(
                         launchExternalFullscreen ? "外部模拟器直启全屏" : "外部模拟器窗口启动",
                         systemImage: launchExternalFullscreen ? "arrow.up.left.and.arrow.down.right" : "macwindow"
                     )
+                }
+                HoverMenuRow(isControllerFocused: isSettingsVisible && settingsSelection == settingsItemCount - 3) {
+                    isSettingsVisible = false
+                    showingSystemFirmware = true
+                } label: {
+                    Label("固件与 BIOS 管理", systemImage: "cpu")
                 }
                 HoverMenuRow(isControllerFocused: isSettingsVisible && settingsSelection == settingsItemCount - 2) {
                     isSettingsVisible = false
@@ -1335,7 +1344,7 @@ struct GameLibraryView: View {
         selectedGameID = visibleGames[target].id
     }
 
-    private var settingsItemCount: Int { AppLanguage.allCases.count + 5 + (library.gameDirectoryPath == nil ? 0 : 1) }
+    private var settingsItemCount: Int { AppLanguage.allCases.count + 6 + (library.gameDirectoryPath == nil ? 0 : 1) }
 
     private func activateSettingsSelection() {
         let count = AppLanguage.allCases.count
@@ -1351,8 +1360,11 @@ struct GameLibraryView: View {
             isSettingsVisible = false
             showingSaveSync = true
         } else if settingsSelection == settingsItemCount - 3 {
-            launchExternalFullscreen.toggle()
+            isSettingsVisible = false
+            showingSystemFirmware = true
         } else if settingsSelection == settingsItemCount - 4 {
+            launchExternalFullscreen.toggle()
+        } else if settingsSelection == settingsItemCount - 5 {
             hideEmptyPlatforms.toggle()
         } else {
             library.scanGameDirectory(refreshAllMetadata: true, language: language.scrapeLanguage)

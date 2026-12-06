@@ -159,60 +159,189 @@ PYMODULES
   if [[ -d "$core_dir/System" ]]; then
     ditto "$core_dir/System" "$app/CoreAssets"
   fi
-  # BIOS and firmware staged for the Mac app travel along under CoreAssets.
-  # The device copies them into its own folders, filling in only what is
-  # missing (PhoneLibrary.mergeTree / PS3Player). Run from a source checkout
-  # they are in build/system-files; from inside the Mac app bundle, where
-  # this script is a copy, they are the bundle's own Resources/SystemFiles.
+  # Stage BIOS and console firmware from Game Center's managed SystemFiles store,
+  # repo build/system-files, or local desktop emulators into CoreAssets/ so the
+  # generated iOS IPA works out of the box without manual per-emulator imports.
   system_files="$root/build/system-files"
   [[ -d "$system_files" ]] || system_files="$root/../SystemFiles"
-  if [[ -d "$system_files/PS1BIOS" ]]; then
-    mkdir -p "$app/CoreAssets/PS1"
-    /usr/bin/python3 - "$system_files/PS1BIOS" "$app/CoreAssets/PS1" <<'PYPS1'
-import hashlib, pathlib, shutil, sys
-src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-canonical = {
+  /usr/bin/python3 - "$system_files" "$app/CoreAssets" <<'PYSYSFILES'
+import hashlib, os, pathlib, shutil, subprocess, sys
+
+repo_sys = pathlib.Path(sys.argv[1])
+core_assets = pathlib.Path(sys.argv[2])
+support = pathlib.Path.home() / "Library/Application Support"
+gc_sys = support / "Game Center/SystemFiles"
+
+def ditto_copy(src: pathlib.Path, dst: pathlib.Path):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["/usr/bin/ditto", str(src), str(dst)], check=True)
+
+def valid_pup(p: pathlib.Path) -> bool:
+    try:
+        with p.open("rb") as f:
+            return f.read(5) == b"SCEUF"
+    except OSError:
+        return False
+
+# 1. PS1 BIOS -> CoreAssets/ps1/
+ps1_canonical = {
     "8dd7d5296a650fac7319bce665a6a53c": "scph5500.bin",
+    "490f666e1afb15b7362b407c39bd3050": "scph5501.bin",
     "490f666e1afb15b7362b406ed1cea246": "scph5501.bin",
     "32736f17079d0b2b7024407c39bd3050": "scph5502.bin",
     "924e392ed05558ffdb115408c263dccf": "scph1001.bin",
     "c53ca5908936d412331790f4426c6c33": "psxonpsp660.bin",
 }
-written = set()
-for item in sorted(src.iterdir()):
-    if not item.is_file():
+ps1_dirs = [
+    gc_sys / "PS1BIOS",
+    repo_sys / "PS1BIOS",
+    support / "Game Center/CoreSystem/ps1",
+    support / "DuckStation/bios",
+]
+ps1_dst = core_assets / "ps1"
+ps1_written = set()
+ps1_fallback_bins = []
+for d in ps1_dirs:
+    if not d.is_dir():
         continue
-    digest = hashlib.md5(item.read_bytes()).hexdigest()
-    target_name = canonical.get(digest)
-    if target_name and target_name not in written:
-        shutil.copy2(item, dst / target_name)
-        written.add(target_name)
-if not written:
-    for item in sorted(src.iterdir()):
-        if item.is_file() and item.suffix.lower() == ".bin":
-            shutil.copy2(item, dst / item.name.lower())
-PYPS1
-  fi
-  if [[ -d "$system_files/PS2BIOS" ]]; then
-    mkdir -p "$app/CoreAssets/PS2/pcsx2/bios"
-    for file in "$system_files/PS2BIOS"/*; do
-      [[ -f "$file" ]] || continue
-      case "${file##*.}" in
-        bin|BIN|rom0|ROM0|rom1|ROM1|rom2|ROM2|erom|EROM|mec|MEC|nvm|NVM) cp "$file" "$app/CoreAssets/PS2/pcsx2/bios/" ;;
-      esac
-    done
-  fi
-  if [[ -d "$system_files/WiiU" ]]; then
-    ditto "$system_files/WiiU" "$app/CoreAssets/WiiU"
-  fi
-  if [[ -d "$system_files/PSVFirmware" ]]; then
-    ditto "$system_files/PSVFirmware" "$app/CoreAssets/PSV"
-  fi
-  if [[ -d "$system_files/PS3Firmware" ]]; then
-    ditto "$system_files/PS3Firmware" "$app/CoreAssets/ps3"
-  elif [[ -d "$system_files/PS3" ]]; then
-    ditto "$system_files/PS3" "$app/CoreAssets/ps3"
-  fi
+    for item in sorted(d.iterdir()):
+        if not item.is_file() or item.suffix.lower() not in {".bin", ".rom"}:
+            continue
+        size = item.stat().st_size
+        if not (128 * 1024 <= size <= 8 * 1024 * 1024):
+            continue
+        digest = hashlib.md5(item.read_bytes()).hexdigest()
+        cname = ps1_canonical.get(digest)
+        if cname and cname not in ps1_written:
+            ps1_dst.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, ps1_dst / cname)
+            ps1_written.add(cname)
+        elif len(ps1_fallback_bins) < 6:
+            ps1_fallback_bins.append(item)
+if not ps1_written and ps1_fallback_bins:
+    ps1_dst.mkdir(parents=True, exist_ok=True)
+    for item in ps1_fallback_bins:
+        target = ps1_dst / item.name.lower()
+        if not target.exists():
+            shutil.copy2(item, target)
+
+# 2. PS2 BIOS -> CoreAssets/ps2/pcsx2/bios/
+ps2_exts = {".bin", ".rom0", ".rom1", ".rom2", ".erom", ".mec", ".nvm"}
+ps2_dst = core_assets / "ps2/pcsx2/bios"
+explicit_ps2_dirs = [gc_sys / "PS2BIOS", repo_sys / "PS2BIOS"]
+staged_ps2 = False
+for d in explicit_ps2_dirs:
+    if not d.is_dir():
+        continue
+    files = [f for f in sorted(d.iterdir()) if f.is_file() and f.suffix.lower() in ps2_exts]
+    if any(f.suffix.lower() == ".bin" and f.stat().st_size >= 2 * 1024 * 1024 for f in files):
+        ps2_dst.mkdir(parents=True, exist_ok=True)
+        for f in files:
+            shutil.copy2(f, ps2_dst / f.name)
+        staged_ps2 = True
+        break
+
+if not staged_ps2:
+    for d in [support / "PCSX2/bios", support / "Game Center/CoreSystem/ps2/pcsx2/bios"]:
+        if not d.is_dir():
+            continue
+        files = [f for f in sorted(d.iterdir()) if f.is_file() and f.suffix.lower() in ps2_exts]
+        main_bins = [f for f in files if f.suffix.lower() == ".bin" and 2 * 1024 * 1024 <= f.stat().st_size <= 8 * 1024 * 1024]
+        if not main_bins:
+            continue
+        total_bytes = sum(f.stat().st_size for f in files)
+        ps2_dst.mkdir(parents=True, exist_ok=True)
+        if total_bytes <= 32 * 1024 * 1024:
+            for f in files:
+                shutil.copy2(f, ps2_dst / f.name)
+        else:
+            # Pick a compact multi-region subset instead of copying 100+ MB of duplicate dumps.
+            chosen_bins = []
+            seen_buckets = set()
+            for b in main_bins:
+                low = b.stem.lower()
+                bucket = "jp" if ("10000" in low or "jp" in low or "j" in low[-2:]) else (
+                    "us" if ("39001" in low or "70012" in low or "us" in low or "a" in low[-2:]) else (
+                    "eu" if ("70004" in low or "eu" in low or "e" in low[-2:]) else "other"))
+                if bucket not in seen_buckets or len(chosen_bins) < 2:
+                    seen_buckets.add(bucket)
+                    chosen_bins.append(b)
+                if len(chosen_bins) >= 4:
+                    break
+            stems = {b.stem.lower() for b in chosen_bins}
+            for f in files:
+                if f in chosen_bins or f.stem.lower() in stems:
+                    shutil.copy2(f, ps2_dst / f.name)
+        break
+
+# 3. Wii U keys -> CoreAssets/wiiu/
+for wiiu_src in [gc_sys / "WiiU", repo_sys / "WiiU"]:
+    if wiiu_src.is_dir():
+        ditto_copy(wiiu_src, core_assets / "wiiu")
+        break
+cemu_keys = support / "Cemu/keys.txt"
+if cemu_keys.is_file() and not (core_assets / "wiiu/keys.txt").is_file():
+    (core_assets / "wiiu").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(cemu_keys, core_assets / "wiiu/keys.txt")
+
+# 4. PS3 Firmware -> CoreAssets/ps3/ (prefer pre-extracted dev_flash for 0-second phone readiness)
+ps3_flash_sources = [
+    gc_sys / "PS3Firmware/dev_flash",
+    repo_sys / "PS3Firmware/dev_flash",
+    repo_sys / "PS3/dev_flash",
+    support / "rpcs3/dev_flash",
+]
+staged_ps3 = False
+for flash in ps3_flash_sources:
+    if (flash / "vsh/module/vsh.self").is_file():
+        print("GC_MOBILE_DETAIL\t正在内嵌已安装的 PS3 系统固件 (dev_flash)", flush=True)
+        ditto_copy(flash, core_assets / "ps3/dev_flash")
+        staged_ps3 = True
+        break
+if not staged_ps3:
+    for pup_dir in [gc_sys / "PS3Firmware", repo_sys / "PS3Firmware", repo_sys / "PS3"]:
+        if not pup_dir.is_dir():
+            continue
+        pups = [p for p in sorted(pup_dir.iterdir()) if p.is_file() and p.suffix.lower() == ".pup" and valid_pup(p)]
+        if pups:
+            print("GC_MOBILE_DETAIL\t正在内嵌 PS3 固件安装包 (PS3UPDAT.PUP)", flush=True)
+            (core_assets / "ps3").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(pups[0], core_assets / "ps3/PS3UPDAT.PUP")
+            break
+
+# 5. PS Vita Firmware -> CoreAssets/psv/ (prefer vs0/os0/pd0/sa0 partitions + any supplementary .PUP)
+psv_fs_sources = [
+    gc_sys / "PSVFirmware",
+    repo_sys / "PSVFirmware",
+    support / "Vita3K/Vita3K/fs",
+]
+staged_psv_vs0 = False
+staged_psv_pd0 = False
+for fs_root in psv_fs_sources:
+    vs0 = fs_root / "vs0"
+    if vs0.is_dir() and any(x.name != ".DS_Store" for x in vs0.iterdir()):
+        print("GC_MOBILE_DETAIL\t正在内嵌已安装的 PS Vita 系统固件分区", flush=True)
+        for part in ("vs0", "os0", "pd0", "sa0"):
+            part_src = fs_root / part
+            if part_src.is_dir() and any(x.name != ".DS_Store" for x in part_src.iterdir()):
+                ditto_copy(part_src, core_assets / "psv" / part)
+                if part == "vs0":
+                    staged_psv_vs0 = True
+                elif part == "pd0":
+                    staged_psv_pd0 = True
+        break
+
+for pup_dir in [gc_sys / "PSVFirmware", repo_sys / "PSVFirmware"]:
+    if not pup_dir.is_dir():
+        continue
+    for pup in sorted(pup_dir.iterdir()):
+        if not (pup.is_file() and pup.suffix.lower() == ".pup" and valid_pup(pup)):
+            continue
+        is_font = "PSP2" in pup.name.upper()
+        if (is_font and not staged_psv_pd0) or (not is_font and not staged_psv_vs0):
+            (core_assets / "psv").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(pup, core_assets / "psv" / pup.name)
+PYSYSFILES
   native_runtimes=$(/usr/bin/python3 - "$request/platforms.json" <<'PYNATIVE'
 import json, sys
 platforms = json.load(open(sys.argv[1]))

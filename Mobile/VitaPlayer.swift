@@ -525,6 +525,40 @@ private final class VitaSession: NSObject, ObservableObject {
         performanceMode: Int,
         resolutionScale: Double
     ) async {
+        // 0. Auto-install any bundled or user-dropped PSVUPDAT.PUP / PSP2UPDAT.PUP
+        // in CoreAssets/psv or Documents/BIOS/psv if partitions are not yet populated.
+        let initialMask = bridge.sessionFirmwareMask()
+        if (initialMask & 0b010) == 0 || (initialMask & 0b100) == 0 {
+            let candidateDirs = [
+                PhoneLibrary.coreAssets(folder: rom.platform.folder),
+                library.bios.appendingPathComponent(rom.platform.folder, isDirectory: true),
+                library.bios.appendingPathComponent("PSV", isDirectory: true)
+            ].compactMap { $0 }
+            let pups: [URL] = candidateDirs.flatMap { dir -> [URL] in
+                ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? [])
+                    .filter { $0.pathExtension.lowercased() == "pup" }
+            }
+            let pendingPUPs = pups.filter { pup in
+                let isFont = pup.lastPathComponent.uppercased().contains("PSP2")
+                return isFont ? ((bridge.sessionFirmwareMask() & 0b100) == 0) : ((bridge.sessionFirmwareMask() & 0b010) == 0)
+            }
+            if !pendingPUPs.isEmpty {
+                statusText = "正在自动安装内置 PS Vita 系统固件…"
+                await Task.detached(priority: .userInitiated) {
+                    let stagingDir = URL(fileURLWithPath: bridge.stagingPath(), isDirectory: true)
+                    try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                    for pup in pendingPUPs {
+                        let staged = stagingDir.appendingPathComponent("auto-\(UUID().uuidString)-\(pup.lastPathComponent)")
+                        if (try? FileManager.default.copyItem(at: pup, to: staged)) != nil {
+                            _ = bridge.install(stagedPath: staged.path, replaceExisting: true)
+                            try? FileManager.default.removeItem(at: staged)
+                        }
+                    }
+                }.value
+                self.firmwareInstalled = (bridge.sessionFirmwareMask() & 0b010) != 0
+            }
+        }
+
         // 1. Ensure ROM is installed in Vita3K's ux0/app/<TITLE_ID> first so game &
         // firmware readiness are verified even before JIT is attached.
         statusText = "正在检查并安装 PS Vita 游戏数据…"

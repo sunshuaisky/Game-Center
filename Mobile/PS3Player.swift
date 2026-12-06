@@ -329,10 +329,13 @@ private final class PS3Session: NSObject, ObservableObject {
     ) {
         let clampedRes = [50, 75, 100, 150].contains(resolutionPercent) ? resolutionPercent : 100
         core.setGlobalSetting("emulator.prevent_display_sleep", value: "true")
+        core.setGlobalSetting("gpu.stretch_to_display", value: "false")
         core.setGlobalSetting("audio.enable_buffering", value: "true")
         core.setGlobalSetting("audio.time_stretching", value: "true")
 
         let perGame: [(String, String)] = [
+            ("gpu.stretch_to_display", "false"),
+            ("gpu.aspect_ratio", "16:9"),
             ("gpu.resolution_scale", "\(clampedRes)"),
             ("gpu.async_texture_uploads", "true"),
             ("gpu.multithreaded_rsx", "true"),
@@ -920,9 +923,10 @@ struct PS3Player: View {
                             .padding(.bottom, 8)
                         }
 
-                        // Keep one stable CAMetalLayer instance across portrait and landscape rotations.
+                        // Keep one stable CAMetalLayer instance across portrait and landscape rotations,
+                        // scaling proportionally (16:9 aspect-fit) to fill the screen without stretching.
                         PS3SurfaceView(view: session.surfaceView)
-                            .aspectRatio(wide ? nil : (16.0 / 9.0), contentMode: .fit)
+                            .aspectRatio(16.0 / 9.0, contentMode: .fit)
                             .frame(maxWidth: .infinity, maxHeight: wide ? .infinity : nil)
                             .clipShape(RoundedRectangle(cornerRadius: wide ? 0 : 12, style: .continuous))
                             .padding(.horizontal, wide ? 0 : 10)

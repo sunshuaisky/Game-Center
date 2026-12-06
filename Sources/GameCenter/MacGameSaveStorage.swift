@@ -144,6 +144,7 @@ enum MacGameSaveStorage {
                 try setINI(at: ini, section: "Folders", key: key, value: folder.appendingPathComponent(name).path)
             }
         case .ps3:
+            SystemFileRestorer.ensureInstalledBeforeExternalLaunch(platform: .ps3, emulatorApp: emulator, support: support)
             // RPCS3 stores per-account saves and trophies inside its HDD image;
             // alias the account directories into the library save folder.
             let account = support.appendingPathComponent("rpcs3/dev_hdd0/home/00000001")
@@ -152,6 +153,7 @@ enum MacGameSaveStorage {
             // and the user has not saved a custom RPCS3 input profile yet.
             ensureRPCS3GamepadConfigIfNeeded(support: support)
         case .psv:
+            SystemFileRestorer.ensureInstalledBeforeExternalLaunch(platform: .psv, emulatorApp: emulator, support: support)
             // Vita3K keeps savedata and trophies under ux0; alias them out.
             let account = support.appendingPathComponent("Vita3K/Vita3K/fs/ux0/user/00")
             for name in ["savedata", "trophy"] { try route(account.appendingPathComponent(name), folder.appendingPathComponent(name)) }

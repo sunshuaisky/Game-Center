@@ -75,10 +75,15 @@ enum MacEmbeddedSaveBridge {
 
         case .ps1:
             SystemFileRestorer.preparePS1BIOS(support: support)
+            let managedStore = SystemFileRestorer.managedFolder(for: .ps1, support: support)
             let duckStationBIOS = support.appendingPathComponent("DuckStation/bios", isDirectory: true)
             let bundledBIOS = Bundle.main.resourceURL?.appendingPathComponent("SystemFiles/PS1BIOS", isDirectory: true)
             let biosDir: URL
-            if hasBIOSFiles(in: duckStationBIOS) {
+            if hasBIOSFiles(in: defaultSystemDir) {
+                biosDir = defaultSystemDir
+            } else if hasBIOSFiles(in: managedStore) {
+                biosDir = managedStore
+            } else if hasBIOSFiles(in: duckStationBIOS) {
                 biosDir = duckStationBIOS
             } else if let bundledBIOS, hasBIOSFiles(in: bundledBIOS) {
                 biosDir = bundledBIOS
@@ -176,12 +181,18 @@ enum MacEmbeddedSaveBridge {
             let pcsx2Profile = defaultSystemDir.appendingPathComponent("pcsx2", isDirectory: true)
             try fm.createDirectory(at: pcsx2Profile, withIntermediateDirectories: true)
 
+            let managedStore = SystemFileRestorer.managedFolder(for: .ps2, support: support)
             let managedBIOS = support.appendingPathComponent("PCSX2/bios", isDirectory: true)
             let bundledBIOS = Bundle.main.resourceURL?.appendingPathComponent("SystemFiles/PS2BIOS", isDirectory: true)
             let biosDest = pcsx2Profile.appendingPathComponent("bios", isDirectory: true)
-            if !fm.fileExists(atPath: biosDest.path), (try? fm.destinationOfSymbolicLink(atPath: biosDest.path)) == nil {
+            if !hasBIOSFiles(in: biosDest) {
+                if (try? fm.destinationOfSymbolicLink(atPath: biosDest.path)) != nil || fm.fileExists(atPath: biosDest.path) {
+                    try? fm.removeItem(at: biosDest)
+                }
                 if hasBIOSFiles(in: managedBIOS) {
                     try? fm.createSymbolicLink(at: biosDest, withDestinationURL: managedBIOS)
+                } else if hasBIOSFiles(in: managedStore) {
+                    try? fm.createSymbolicLink(at: biosDest, withDestinationURL: managedStore)
                 } else if let bundledBIOS, hasBIOSFiles(in: bundledBIOS) {
                     try? fm.copyItem(at: bundledBIOS, to: biosDest)
                 } else {

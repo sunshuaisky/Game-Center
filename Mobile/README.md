@@ -125,7 +125,7 @@ GB/GBC、GBA、NDS、3DS、PSP、PS1 使用现有 libretro 宿主，Switch 保�
 | PS3 | RPCS3 iOS v0.12（ARMv8.4-A）原生框架，Vulkan / MoltenVK | 首次启动需安装官方固件 `PS3UPDAT.PUP`（可在游戏页直接导入，或放入 `BIOS/ps3/PS3UPDAT.PUP`）；连接兼容 JIT 调试器时自动启用 LLVM/SPU JIT，未连接时自动回退解释器 |
 | PS Vita | Vita3K / Veeb 原生框架，Vulkan / MoltenVK | 支持 JIT 与无 JIT Unicorn 解释器自动回退，支持导入固件与 VPK/ZIP/PKG/目录 |
 
-构建时已准备的 PS1 与 PS2 BIOS、PS3 与 PSV 固件（若放入本地 `build/system-files/`）会打包在 `CoreAssets/` 下，不依赖下载目录。应用打开时自动写入 `BIOS/<平台>`（在「文件」应用里可见），只补缺失文件，已有文件不会被覆盖。
+在 Mac 端「设置 → 固件与 BIOS 管理」中导入（或本机模拟器已安装）的 PS1 / PS2 BIOS、PS3 固件与 PS Vita 固件，会在生成 IPA 时自动打包在 `CoreAssets/` 下；手机端启动时自动写入并安装，无需在手机各模拟器中重复导入。已有文件不会被覆盖，后续也可在手机应用内随时手动更新 `.PUP` 固件。
 
 Wii U 支持 WUA/WUX/WUD/RPX 和含 `title.tmd` 或 `code/*.rpx` 的内容文件夹；PS3 支持光盘 `.iso`（可附同名 `.dkey`/`.key`）、`.pkg`（可附 `.rap` 授权）、`.zip` 及含 `PS3_GAME/PARAM.SFO` 或 `PARAM.SFO` + `USRDIR/EBOOT.BIN` 的完整游戏目录。PS3 存档与奖杯通过 `GameLibrary/save/ps3/{savedata,trophy}` 与 macOS 端保持 1:1 互通。
 

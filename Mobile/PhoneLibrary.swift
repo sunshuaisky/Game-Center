@@ -97,8 +97,12 @@ struct PhoneLibrary {
 
     /// Installs the BIOS and firmware bundled for `platform` into BIOS/<platform>,
     /// the folder its core reads and the one visible in the Files app.
+    /// Large partition trees (PS3 dev_flash / PSV vs0..pd0) are mounted directly
+    /// into each native emulator's private sandbox by PS3Player / VitaPlayer so
+    /// they are never duplicated twice in Documents.
     @discardableResult
     func seedSystemFiles(for platform: Format.Platform) -> Int {
+        if ["rpcs3", "vita3k"].contains(platform.runtime) { return 0 }
         guard let source = Self.coreAssets(folder: platform.folder) else { return 0 }
         return Self.systemFilesQueue.sync {
             Self.mergeTree(from: source, into: bios.appendingPathComponent(platform.folder, isDirectory: true))
@@ -311,13 +315,31 @@ struct PhoneLibrary {
                     try Data(contentsOf: source).write(to: switchRoot.appendingPathComponent(Format.catalog), options: .atomic)
                 } else {
                     let ext = source.pathExtension.lowercased()
+                    let upperName = source.lastPathComponent.uppercased()
                     let ps3 = platforms.first { $0.runtime == "rpcs3" }
-                    if ext == "pup", let ps3,
-                       platform?.runtime == "rpcs3" || source.lastPathComponent.uppercased().contains("PS3") {
+                    let psv = platforms.first { $0.runtime == "vita3k" }
+                    if ext == "pup", let psv,
+                       platform?.runtime == "vita3k" || upperName.contains("PSV") || upperName.contains("PSP2") {
+                        let fwDir = bios.appendingPathComponent(psv.folder, isDirectory: true)
+                        try FileManager.default.createDirectory(at: fwDir, withIntermediateDirectories: true)
+                        let destName = upperName.contains("PSP2") ? "PSP2UPDAT.PUP" : "PSVUPDAT.PUP"
+                        try Data(contentsOf: source).write(to: fwDir.appendingPathComponent(destName), options: .atomic)
+                    } else if ext == "pup", let ps3,
+                       platform?.runtime == "rpcs3" || upperName.contains("PS3") || platform == nil {
                         let fwDir = bios.appendingPathComponent(ps3.folder, isDirectory: true)
                         try FileManager.default.createDirectory(at: fwDir, withIntermediateDirectories: true)
                         let dest = fwDir.appendingPathComponent("PS3UPDAT.PUP")
                         try Data(contentsOf: source).write(to: dest, options: .atomic)
+                    } else if ["rom0", "rom1", "rom2", "erom", "mec", "nvm"].contains(ext)
+                                || (ext == "bin" && upperName.hasPrefix("SCPH")) {
+                        let fileSize = (try? source.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                        let isPS2BIOS = platform?.id == "ps2" || fileSize >= 2 * 1024 * 1024 || ["rom0", "rom1", "rom2", "erom", "mec", "nvm"].contains(ext)
+                        let biosTarget = isPS2BIOS
+                            ? bios.appendingPathComponent("ps2/pcsx2/bios", isDirectory: true)
+                            : bios.appendingPathComponent("ps1", isDirectory: true)
+                        try FileManager.default.createDirectory(at: biosTarget, withIntermediateDirectories: true)
+                        let destName = isPS2BIOS ? source.lastPathComponent : source.lastPathComponent.lowercased()
+                        try Data(contentsOf: source).write(to: biosTarget.appendingPathComponent(destName), options: .atomic)
                     } else if ["rap", "dkey", "key"].contains(ext), let ps3,
                               platform == nil || platform?.runtime == "rpcs3" {
                         let dir = romFolder(ps3)

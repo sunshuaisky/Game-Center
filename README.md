@@ -16,6 +16,7 @@
   - 支持 Xbox / PlayStation DualSense / Switch Pro / MFi 等外接手柄（`GCController` / SDL），支持热插拔检测与界面全手柄导航。
   - 针对纯十字键掌机自动开启左摇杆镜像，带独立摇杆的 3D 主机不产生重复方向输入；iOS 端提供多点触控虚拟手柄与外接手柄无缝融合。
 - **Switch 双引擎（S2Arm / NXNative）与金手指**：支持构建 macOS 原生应用与 iOS `.gcimport` 游戏包，内置 Atmosphère `.txt` 金手指管理与运行时热切换。
+- **统一固件与 BIOS 管理**：在「设置 → 固件与 BIOS 管理」中一次导入 PS1 / PS2 BIOS 与 PS3 / PS Vita 官方 `.PUP` 固件，即可自动配置本机模拟器并在「生成 iOS App」时直接内置到手机端，无需在各模拟器中逐个导入。
 - **统一存档 & iCloud 同步**：以 `save/<平台>/` 作为唯一持久存档根目录，按文件修改时间进行增量同步并自动保留冲突/覆盖前备份。
 - **多语言与明暗外观**：支持简体中文、English、日本語，界面自动跟随系统或手动切换浅色 / 暗黑模式。
 
@@ -113,7 +114,7 @@
 ```
 脚本会自动下载并校验各平台原生 `arm64` 核心与独立模拟器，验证无外部 Homebrew 动态库依赖后，在 `build/Game Center.app` 生成完整应用包。
 
-> 如需内置个人备份的 BIOS / 固件，可在构建前放入本地 `build/system-files/`（该目录已被 `.gitignore` 忽略，**切勿提交到公开仓库**）。
+> 新用户可在运行应用后打开「设置 → 固件与 BIOS 管理」直接导入个人备份的 PS1 / PS2 BIOS 与 PS3 / PS Vita `.PUP` 固件（离线打包也可放入本地已忽略的 `build/system-files/`，**切勿提交到公开仓库**）。
 
 ### 3. 生成 iOS 安装包（IPA）
 - **图形界面**：打开 `build/Game Center.app`，点击顶栏「生成 iOS App」即可输出 `Game Center.ipa`（自动读取本机有效 Apple 开发证书并匹配已连接设备的签名团队）。
