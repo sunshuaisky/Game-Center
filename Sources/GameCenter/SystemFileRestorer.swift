@@ -73,6 +73,26 @@ enum SystemFileRestorer {
         let summary: String
         let detail: String
         let managedDirectory: URL
+        let managedDirectoryExists: Bool
+
+        init(target: ConsoleTarget, ready: Bool, summary: String, detail: String, managedDirectory: URL) {
+            self.target = target
+            self.ready = ready
+            self.summary = summary
+            self.detail = detail
+            self.managedDirectory = managedDirectory
+            self.managedDirectoryExists = FileManager.default.fileExists(atPath: managedDirectory.path)
+        }
+
+        static func placeholder(for target: ConsoleTarget, support: URL = applicationSupport()) -> StatusSnapshot {
+            StatusSnapshot(
+                target: target,
+                ready: false,
+                summary: "正在检测…",
+                detail: target.expectedHint,
+                managedDirectory: managedFolder(for: target, support: support)
+            )
+        }
     }
 
     struct ImportError: LocalizedError {
@@ -549,10 +569,19 @@ enum SystemFileRestorer {
             if lExact != rExact { return lExact }
             return lhs.lastPathComponent < rhs.lastPathComponent
         }
-        guard let chosenProd = sortedProd.first(where: { countValidSwitchKeyEntries(in: $0) > 0 }) else {
+        var chosenProd: URL?
+        var keyCount = 0
+        for candidate in sortedProd {
+            let count = countValidSwitchKeyEntries(in: candidate)
+            if count > 0 {
+                chosenProd = candidate
+                keyCount = count
+                break
+            }
+        }
+        guard let chosenProd else {
             throw ImportError("所选文件不是有效的 Switch prod.keys 密钥文本（未检测到有效的十六进制密钥条目）。")
         }
-        let keyCount = countValidSwitchKeyEntries(in: chosenProd)
 
         let managed = managedFolder(for: .switchKeys, support: support)
         try fm.createDirectory(at: managed, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -799,9 +828,11 @@ enum SystemFileRestorer {
             guard !key.isEmpty,
                   value.count >= 16,
                   value.count.isMultiple(of: 2),
-                  key.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "." || $0 == "-" }),
-                  value.unicodeScalars.allSatisfy({
-                      ($0.value >= 48 && $0.value <= 57) || ($0.value >= 65 && $0.value <= 70) || ($0.value >= 97 && $0.value <= 102)
+                  key.utf8.allSatisfy({
+                      ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) || $0 == 95 || $0 == 46 || $0 == 45
+                  }),
+                  value.utf8.allSatisfy({
+                      ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 70) || ($0 >= 97 && $0 <= 102)
                   }) else {
                 continue
             }

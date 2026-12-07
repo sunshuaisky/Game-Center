@@ -387,6 +387,8 @@ final class RetroScreenUIView: UIView {
     private let nearestSampler: MTLSamplerState?
     private let linearSampler: MTLSamplerState?
     private var metalLayer: CAMetalLayer?
+    private var textures: [MTLTexture] = []
+    private var textureRingIndex = 0
     private var texture: MTLTexture?
 
     // CALayer fallback when Metal is unavailable
@@ -546,7 +548,7 @@ final class RetroScreenUIView: UIView {
         guard width > 0, height > 0 else { return }
         if let device, metalLayer != nil, pipelineState != nil, commandQueue != nil {
             os_unfair_lock_lock(&lock)
-            if texture == nil || texture?.width != width || texture?.height != height {
+            if textures.count != 3 || textures.first?.width != width || textures.first?.height != height {
                 let desc = MTLTextureDescriptor.texture2DDescriptor(
                     pixelFormat: .bgra8Unorm,
                     width: width,
@@ -555,15 +557,19 @@ final class RetroScreenUIView: UIView {
                 )
                 desc.usage = [.shaderRead]
                 desc.storageMode = .shared
-                texture = device.makeTexture(descriptor: desc)
+                textures = (0..<3).compactMap { _ in device.makeTexture(descriptor: desc) }
+                textureRingIndex = 0
             }
-            if let tex = texture {
-                tex.replace(
+            if !textures.isEmpty {
+                let target = textures[textureRingIndex]
+                textureRingIndex = (textureRingIndex + 1) % textures.count
+                target.replace(
                     region: MTLRegionMake2D(0, 0, width, height),
                     mipmapLevel: 0,
                     withBytes: pixels,
                     bytesPerRow: width * 4
                 )
+                texture = target
             }
             frameSize = CGSize(width: width, height: height)
             displayAspectRatio = aspectRatio

@@ -31,6 +31,137 @@ public enum GameSaveLayout {
         }
     }
 
+    /// Cleans up legacy embedded-core runtime wrappers (`3ds/{Azahar,Citra}`, `psp/PSP`, `wii/User`)
+    /// that earlier builds placed directly inside `save/`, removing internal relative symlinks
+    /// (`sdmc`, `nand`, `SAVEDATA`, `GC`, `Wii`) while preserving canonical save data and evacuating
+    /// non-save caches (`shaders`, `sysdata`, `Cache`) out of `save/`. External symlinks are untouched
+    /// so `CloudSaveDirectorySync` continues rejecting unsafe external links.
+    @discardableResult
+    public static func repairEmbeddedCoreSaveFolders(saveRoot: URL, cache: URL) throws -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: saveRoot.path) else { return false }
+        let resolvedRoot = saveRoot.resolvingSymlinksInPath().standardizedFileURL.path
+        var modified = false
+
+        func isSymbolicLink(_ url: URL) -> Bool {
+            (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+                || (try? fm.destinationOfSymbolicLink(atPath: url.path)) != nil
+        }
+
+        func isInternalSaveSymlink(_ url: URL) -> Bool {
+            guard let rawDest = try? fm.destinationOfSymbolicLink(atPath: url.path) else { return false }
+            let targetURL = rawDest.hasPrefix("/")
+                ? URL(fileURLWithPath: rawDest)
+                : url.deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent(rawDest)
+            let normalized = targetURL.standardizedFileURL.resolvingSymlinksInPath().path
+            return normalized == resolvedRoot || normalized.hasPrefix(resolvedRoot + "/")
+        }
+
+        func evacuateToCache(_ item: URL, label: String) throws {
+            if item.lastPathComponent == ".DS_Store" {
+                try? fm.removeItem(at: item)
+                modified = true
+                return
+            }
+            let dst = cache.appendingPathComponent("Recovered/\(UUID().uuidString)/\(label)/\(item.lastPathComponent)")
+            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.moveItem(at: item, to: dst)
+            modified = true
+        }
+
+        func removeIfEmpty(_ dir: URL) {
+            guard !isSymbolicLink(dir),
+                  let remaining = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+            let meaningful = remaining.filter { $0.lastPathComponent != ".DS_Store" }
+            if meaningful.isEmpty {
+                try? fm.removeItem(at: dir)
+                modified = true
+            }
+        }
+
+        // 1. 3DS: `save/3ds/{Azahar,Citra}/{sdmc,nand}` & `save/3ds/sysdata`
+        let threeDSRoot = saveRoot.appendingPathComponent("3ds", isDirectory: true)
+        if !isSymbolicLink(threeDSRoot), fm.fileExists(atPath: threeDSRoot.path) {
+            let iosBIOS3DS = saveRoot.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("BIOS/3ds", isDirectory: true)
+            let iosBIOSParent = iosBIOS3DS.deletingLastPathComponent()
+            func preserve3DSKeysIfNeeded(from sysdataDir: URL) {
+                let keyFile = sysdataDir.appendingPathComponent("aes_keys.txt")
+                guard !isSymbolicLink(keyFile), fm.fileExists(atPath: keyFile.path),
+                      fm.fileExists(atPath: iosBIOSParent.path) else { return }
+                let dst = iosBIOS3DS.appendingPathComponent("aes_keys.txt")
+                if !fm.fileExists(atPath: dst.path) {
+                    try? fm.createDirectory(at: iosBIOS3DS, withIntermediateDirectories: true)
+                    try? fm.copyItem(at: keyFile, to: dst)
+                }
+            }
+
+            let rootSysdata = threeDSRoot.appendingPathComponent("sysdata", isDirectory: true)
+            if !isSymbolicLink(rootSysdata), fm.fileExists(atPath: rootSysdata.path) {
+                preserve3DSKeysIfNeeded(from: rootSysdata)
+                try evacuateToCache(rootSysdata, label: "3ds")
+            }
+
+            for flavor in ["Azahar", "Citra"] {
+                let wrapper = threeDSRoot.appendingPathComponent(flavor, isDirectory: true)
+                guard !isSymbolicLink(wrapper), fm.fileExists(atPath: wrapper.path) else { continue }
+                for sub in ["sdmc", "nand"] {
+                    let canonicalSub = threeDSRoot.appendingPathComponent(sub, isDirectory: true)
+                    try fm.createDirectory(at: canonicalSub, withIntermediateDirectories: true)
+                    let item = wrapper.appendingPathComponent(sub, isDirectory: true)
+                    if isInternalSaveSymlink(item) {
+                        try fm.removeItem(at: item)
+                        modified = true
+                    } else if !isSymbolicLink(item), fm.fileExists(atPath: item.path) {
+                        try merge(item, into: canonicalSub)
+                        try fm.removeItem(at: item)
+                        modified = true
+                    }
+                }
+                let flavorSysdata = wrapper.appendingPathComponent("sysdata", isDirectory: true)
+                if !isSymbolicLink(flavorSysdata), fm.fileExists(atPath: flavorSysdata.path) {
+                    preserve3DSKeysIfNeeded(from: flavorSysdata)
+                }
+                for child in (try? fm.contentsOfDirectory(at: wrapper, includingPropertiesForKeys: [.isSymbolicLinkKey])) ?? [] {
+                    guard !isSymbolicLink(child) else { continue }
+                    try evacuateToCache(child, label: "3ds-\(flavor)")
+                }
+                removeIfEmpty(wrapper)
+            }
+        }
+
+        // 2. PSP: `save/psp/PSP/SAVEDATA` internal alias created by earlier macOS embedded bridge
+        let pspWrapper = saveRoot.appendingPathComponent("psp/PSP", isDirectory: true)
+        if !isSymbolicLink(pspWrapper), fm.fileExists(atPath: pspWrapper.path) {
+            let nestedSave = pspWrapper.appendingPathComponent("SAVEDATA", isDirectory: true)
+            if isInternalSaveSymlink(nestedSave) {
+                try fm.removeItem(at: nestedSave)
+                modified = true
+                removeIfEmpty(pspWrapper)
+            }
+        }
+
+        // 3. Wii: `save/wii/User/{GC,Wii}` internal aliases & Dolphin runtime caches
+        let wiiUser = saveRoot.appendingPathComponent("wii/User", isDirectory: true)
+        if !isSymbolicLink(wiiUser), fm.fileExists(atPath: wiiUser.path) {
+            for sub in ["GC", "Wii"] {
+                let item = wiiUser.appendingPathComponent(sub, isDirectory: true)
+                if isInternalSaveSymlink(item) {
+                    try fm.removeItem(at: item)
+                    modified = true
+                }
+            }
+            let nonSaveNames: Set<String> = ["Cache", "Shaders", "Logs", "Config", "GameSettings", "Load", "ResourcePacks", "ScreenShots", "Dump", ".DS_Store"]
+            for child in (try? fm.contentsOfDirectory(at: wiiUser, includingPropertiesForKeys: [.isSymbolicLinkKey])) ?? [] {
+                if !isSymbolicLink(child) && nonSaveNames.contains(child.lastPathComponent) {
+                    try evacuateToCache(child, label: "wii-User")
+                }
+            }
+            removeIfEmpty(wiiUser)
+        }
+
+        return modified
+    }
+
     /// Keep the engine interchange folder unambiguous. NXNative's default
     /// shader cache used to live beside DM_SAVE and made S2Arm import the wrapper
     /// itself as account data. Retain those artifacts outside the save tree.

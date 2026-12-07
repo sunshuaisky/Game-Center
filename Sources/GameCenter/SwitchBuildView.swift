@@ -230,6 +230,7 @@ struct SwitchBuildView: View {
     @State private var updateURL: URL?
     @State private var dlcURLs: [URL] = []
     @State private var keysURL: URL?
+    @State private var isUsingManagedKeys = false
     @State private var keysNeedReselect = false
     @State private var showingProgress = false
     @State private var isCheckingDependencies = false
@@ -287,11 +288,6 @@ struct SwitchBuildView: View {
             return "自动扫描文件夹中的游戏文件"
         }
         return sourceURL.lastPathComponent
-    }
-
-    private var isUsingManagedKeys: Bool {
-        guard let keysURL, let managed = SystemFileRestorer.resolvedSwitchProdKeysURL() else { return false }
-        return keysURL.standardizedFileURL == managed.standardizedFileURL
     }
 
     private var keysDisplayValue: String {
@@ -1411,6 +1407,7 @@ struct SwitchBuildView: View {
     }
 
     private func restoreSavedKeys() {
+        let managed = SystemFileRestorer.resolvedSwitchProdKeysURL()
         var hadInvalidBookmark = false
         if let bookmark = UserDefaults.standard.data(forKey: Self.prodKeysBookmarkKey) {
             do {
@@ -1425,6 +1422,7 @@ struct SwitchBuildView: View {
                 defer { if access { url.stopAccessingSecurityScopedResource() } }
                 if FileManager.default.fileExists(atPath: url.path) {
                     keysURL = url
+                    isUsingManagedKeys = managed.map { url.standardizedFileURL == $0.standardizedFileURL } ?? false
                     keysNeedReselect = false
                     if stale { saveKeysBookmark(for: url) }
                     return
@@ -1437,11 +1435,13 @@ struct SwitchBuildView: View {
             }
         }
 
-        if let managed = SystemFileRestorer.resolvedSwitchProdKeysURL() {
+        if let managed {
             keysURL = managed
+            isUsingManagedKeys = true
             keysNeedReselect = false
         } else {
             keysURL = nil
+            isUsingManagedKeys = false
             keysNeedReselect = hadInvalidBookmark
         }
     }
@@ -1450,6 +1450,7 @@ struct SwitchBuildView: View {
         if (try? SystemFileRestorer.importItems([url], for: .switchKeys)) != nil,
            let managed = SystemFileRestorer.resolvedSwitchProdKeysURL() {
             keysURL = managed
+            isUsingManagedKeys = true
             keysNeedReselect = false
             session.errorMessage = nil
             return
@@ -1462,19 +1463,24 @@ struct SwitchBuildView: View {
             ?? (try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil))
         guard let bookmark else {
             session.errorMessage = "无法保存密钥文件书签，请重新选择 prod.keys。"
-            keysURL = SystemFileRestorer.resolvedSwitchProdKeysURL()
-            keysNeedReselect = (keysURL == nil)
+            let fallback = SystemFileRestorer.resolvedSwitchProdKeysURL()
+            keysURL = fallback
+            isUsingManagedKeys = fallback != nil
+            keysNeedReselect = (fallback == nil)
             return
         }
         UserDefaults.standard.set(bookmark, forKey: Self.prodKeysBookmarkKey)
         keysURL = url
+        isUsingManagedKeys = SystemFileRestorer.resolvedSwitchProdKeysURL().map { url.standardizedFileURL == $0.standardizedFileURL } ?? false
         keysNeedReselect = false
         session.errorMessage = nil
     }
 
     private func clearSavedKeys() {
         UserDefaults.standard.removeObject(forKey: Self.prodKeysBookmarkKey)
-        keysURL = SystemFileRestorer.resolvedSwitchProdKeysURL()
+        let fallback = SystemFileRestorer.resolvedSwitchProdKeysURL()
+        keysURL = fallback
+        isUsingManagedKeys = fallback != nil
         keysNeedReselect = false
     }
 

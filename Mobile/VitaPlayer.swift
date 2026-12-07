@@ -423,14 +423,16 @@ private final class VitaSession: NSObject, ObservableObject {
             }
         }
 
-        // Seed bundled PSV firmware partitions (vs0/pd0/os0/sa0) if present in CoreAssets/PSV.
+        // Seed bundled PSV firmware partitions (vs0/pd0/os0/sa0) once if present in CoreAssets/psv.
         if let assets = PhoneLibrary.coreAssets(folder: platform.folder) {
             for partition in ["vs0", "pd0", "os0", "sa0"] {
                 let src = assets.appendingPathComponent(partition, isDirectory: true)
-                if fm.fileExists(atPath: src.path) {
-                    let dst = vitaFS.appendingPathComponent(partition, isDirectory: true)
+                let dst = vitaFS.appendingPathComponent(partition, isDirectory: true)
+                let sentinel = dst.appendingPathComponent(".gc-seeded")
+                if fm.fileExists(atPath: src.path), !fm.fileExists(atPath: sentinel.path) {
                     try? fm.createDirectory(at: dst, withIntermediateDirectories: true)
                     PhoneLibrary.mergeTree(from: src, into: dst)
+                    try? Data().write(to: sentinel, options: .atomic)
                 }
             }
         }
@@ -565,10 +567,18 @@ private final class VitaSession: NSObject, ObservableObject {
         let romURL = rom.url
         let romKey = rom.url.lastPathComponent
         let installResult: Result<String, Error> = await Task.detached(priority: .userInitiated) {
-            Self.resolveOrInstallTitleID(bridge: bridge, romURL: romURL, romKey: romKey).flatMap { id in
+            let vitaFS = library.documents.appendingPathComponent("Vita3K/vita", isDirectory: true)
+            return Self.resolveOrInstallTitleID(bridge: bridge, romURL: romURL, romKey: romKey, vitaFS: vitaFS).flatMap { id in
                 Result {
-                    let app = library.documents.appendingPathComponent("Vita3K/vita/ux0/app")
-                    try Self.installBundledUpdate(rom: romURL, titleID: id, app: app)
+                    let stagingDir = URL(fileURLWithPath: bridge.stagingPath(), isDirectory: true)
+                    try VitaContentInstaller.installBundledExtras(
+                        rom: romURL,
+                        titleID: id,
+                        vitaFS: vitaFS,
+                        stagingDir: stagingDir,
+                        reinstallEncrypted: { bridge.install(stagedPath: $0, replaceExisting: true) }
+                    )
+                    _ = bridge.sessionScanApps()
                     return id
                 }
             }
@@ -695,125 +705,19 @@ private final class VitaSession: NSObject, ObservableObject {
         startStatusPolling()
     }
 
-    private nonisolated static func findParamSFO(in url: URL) -> URL? {
-        let fm = FileManager.default
-        var current = url
-        for _ in 0..<4 {
-            let sfo = current.appendingPathComponent("sce_sys/param.sfo")
-            if fm.fileExists(atPath: sfo.path) {
-                return sfo
-            }
-            guard let items = try? fm.contentsOfDirectory(
-                at: current,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            ) else { break }
-            let subdirs = items.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
-            if let direct = subdirs.first(where: { fm.fileExists(atPath: $0.appendingPathComponent("sce_sys/param.sfo").path) }) {
-                return direct.appendingPathComponent("sce_sys/param.sfo")
-            }
-            guard subdirs.count == 1 else { break }
-            current = subdirs[0]
-        }
-        return nil
-    }
-
-    // The iOS core installs just the base directory from multi-content Mai ZIPs.
-    // Apply a matching, newer game update to an APFS clone, then publish the whole title.
-    private nonisolated static func installBundledUpdate(rom: URL, titleID: String, app: URL) throws {
-        guard titleID == extractTitleID(from: titleID), rom.pathExtension.lowercased() == "zip",
-              let archive = archive_read_new() else { return }
-        defer { archive_read_free(archive) }
-        guard archive_read_support_format_zip_seekable(archive) == 0,
-              archive_read_open_filename(archive, rom.path, 65536) == 0 else { return }
-
-        let fm = FileManager.default
-        let installed = app.appendingPathComponent(titleID)
-        let work = app.deletingLastPathComponent().appendingPathComponent("gc-update-" + UUID().uuidString)
-        let infoPath = "sce_sys/param.sfo"
-        let patchFolder = Substring(titleID + "_patch")
-        var entry: OpaquePointer?
-        func nextPath(in reader: OpaquePointer) throws -> [Substring]? {
-            while true {
-                let result = archive_read_next_header(reader, &entry)
-                if result == 1 { return nil }  // ARCHIVE_EOF
-                guard result >= -20, let entry else { throw Vita3KBridge.Failure("无法读取 PS Vita 更新包。") }
-                guard archive_entry_filetype(entry) == S_IFREG, let raw = archive_entry_pathname(entry) else { continue }
-                let parts = String(cString: raw).split(separator: "/")
-                guard !parts.contains("__MACOSX"), let index = parts.lastIndex(of: patchFolder) else { continue }
-                let path = Array(parts.suffix(from: index + 1))
-                if !path.isEmpty && path.allSatisfy({ $0 != "." && $0 != ".." }) { return path }
-            }
-        }
-
-        // Read the update metadata first so subsequent launches only scan the ZIP index.
-        var patchInfo: Data?
-        while let path = try nextPath(in: archive) {
-            guard path.joined(separator: "/") == infoPath else { continue }
-            var data = Data()
-            var chunk = [UInt8](repeating: 0, count: 4096)
-            while true {
-                let count = chunk.withUnsafeMutableBytes { archive_read_data(archive, $0.baseAddress, $0.count) }
-                guard count >= 0, data.count + count <= 1_048_576 else {
-                    throw Vita3KBridge.Failure("PS Vita 更新信息无效。")
-                }
-                if count == 0 { break }
-                data.append(contentsOf: chunk.prefix(count))
-            }
-            patchInfo = data
-            break
-        }
-        guard let patchInfo else { return }
-        try fm.createDirectory(at: work, withIntermediateDirectories: false)
-        defer { try? fm.removeItem(at: work) }
-        let metadata = work.appendingPathComponent("param.sfo")
-        try patchInfo.write(to: metadata)
-        let current = installed.appendingPathComponent(infoPath)
-        guard MobileLibraryFormat.sfoString("TITLE_ID", at: metadata) == titleID,
-              MobileLibraryFormat.sfoString("CATEGORY", at: metadata) == "gp",
-              let version = MobileLibraryFormat.sfoString("APP_VER", at: metadata),
-              let previous = MobileLibraryFormat.sfoString("APP_VER", at: current),
-              version.compare(previous, options: .numeric) == .orderedDescending else { return }
-
-        let updated = work.appendingPathComponent(titleID)
-        guard clonefile(installed.path, updated.path, 0) == 0 else {
-            throw Vita3KBridge.Failure("无法为 PS Vita 更新创建游戏副本，请检查可用空间。")
-        }
-        guard let reader = archive_read_new() else { throw Vita3KBridge.Failure("无法读取 PS Vita 更新包。") }
-        defer { archive_read_free(reader) }
-        guard archive_read_support_format_zip_seekable(reader) == 0,
-              archive_read_open_filename(reader, rom.path, 65536) == 0 else { throw Vita3KBridge.Failure("无法重新打开 PS Vita 更新包。") }
-        let root = updated.resolvingSymlinksInPath().path + "/"
-        while let path = try nextPath(in: reader) {
-            let file = updated.appendingPathComponent(path.joined(separator: "/"))
-            guard file.resolvingSymlinksInPath().path.hasPrefix(root) else { throw Vita3KBridge.Failure("PS Vita 更新路径无效。") }
-            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if fm.fileExists(atPath: file.path) { try fm.removeItem(at: file) }
-            let fd = Darwin.open(file.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
-            guard fd >= 0 else { throw POSIXError(.EIO) }
-            let extracted = archive_read_data_into_fd(reader, fd)
-            let closed = Darwin.close(fd)
-            guard extracted == 0, closed == 0 else { throw Vita3KBridge.Failure("PS Vita 更新文件写入失败。") }
-        }
-        guard try Data(contentsOf: updated.appendingPathComponent(infoPath)) == patchInfo else {
-            throw Vita3KBridge.Failure("PS Vita 更新信息不一致。")
-        }
-        guard renameatx_np(AT_FDCWD, installed.path, AT_FDCWD, updated.path, UInt32(RENAME_SWAP)) == 0 else {
-            throw Vita3KBridge.Failure("无法完成 PS Vita 游戏更新。")
-        }
-    }
-
     private nonisolated static func resolveOrInstallTitleID(
         bridge: Vita3KBridge,
         romURL: URL,
-        romKey: String
+        romKey: String,
+        vitaFS: URL
     ) -> Result<String, Error> {
+        _ = vitaFS
         _ = bridge.sessionScanApps()
         let beforeList = bridge.installedAppIDs()
         let beforeSet = Set(beforeList)
 
         // Direct or nested Vita game folder (e.g. MaiDump .../PCSH10079/sce_sys/param.sfo)
-        let sfoURL = findParamSFO(in: romURL)
+        let sfoURL = VitaContentInstaller.findBaseAppSFO(in: romURL)
         if let sfoURL,
            let id = MobileLibraryFormat.sfoString("TITLE_ID", at: sfoURL), !id.isEmpty,
            beforeSet.contains(id) {
@@ -838,18 +742,37 @@ private final class VitaSession: NSObject, ObservableObject {
             return .failure(Vita3KBridge.Failure("无法获取 PS Vita 安装缓存目录。"))
         }
         let fm = FileManager.default
-        let sourceToStage = sfoURL?.deletingLastPathComponent().deletingLastPathComponent() ?? romURL
-        let staged = stagingDir.appendingPathComponent("gc-\(UUID().uuidString)-\(sourceToStage.lastPathComponent)")
-        do {
-            try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-            if fm.fileExists(atPath: staged.path) { try fm.removeItem(at: staged) }
-            try fm.copyItem(at: sourceToStage, to: staged)
-        } catch {
-            return .failure(Vita3KBridge.Failure("准备 PS Vita 游戏安装包失败：\(error.localizedDescription)"))
-        }
-        defer { try? fm.removeItem(at: staged) }
+        try? fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
 
-        let (rc, report) = bridge.install(stagedPath: staged.path, replaceExisting: false)
+        let rc: Int32
+        let report: String
+        var detectedArchiveTitleID: String?
+
+        if sfoURL == nil, let archiveSummary = VitaContentInstaller.scanArchive(at: romURL) {
+            let outcome = VitaContentInstaller.installBaseAppFromArchive(
+                archiveURL: romURL,
+                summary: archiveSummary,
+                stagingDir: stagingDir,
+                installStaged: { bridge.install(stagedPath: $0, replaceExisting: false) }
+            )
+            rc = outcome.rc
+            report = outcome.report
+            detectedArchiveTitleID = outcome.detectedTitleID
+        } else {
+            let sourceToStage = sfoURL?.deletingLastPathComponent().deletingLastPathComponent() ?? romURL
+            let staged = stagingDir.appendingPathComponent("gc-\(UUID().uuidString)-\(sourceToStage.lastPathComponent)")
+            do {
+                if fm.fileExists(atPath: staged.path) { try fm.removeItem(at: staged) }
+                try fm.copyItem(at: sourceToStage, to: staged)
+            } catch {
+                return .failure(Vita3KBridge.Failure("准备 PS Vita 游戏安装包失败：\(error.localizedDescription)"))
+            }
+            defer { try? fm.removeItem(at: staged) }
+            let outcome = bridge.install(stagedPath: staged.path, replaceExisting: false)
+            rc = outcome.0
+            report = outcome.1
+        }
+
         _ = bridge.sessionScanApps()
         let afterList = bridge.installedAppIDs()
         let afterSet = Set(afterList)
@@ -859,6 +782,10 @@ private final class VitaSession: NSObject, ObservableObject {
             return .failure(Vita3KBridge.Failure("安装 PS Vita 游戏失败（错误码 \(rc)）：" + (detail.isEmpty ? "请确认文件为有效的 .vpk / .zip / .pkg 或解包游戏目录。" : detail)))
         }
 
+        if let detectedArchiveTitleID, afterSet.contains(detectedArchiveTitleID) {
+            saveMappedTitleID(detectedArchiveTitleID, for: romKey)
+            return .success(detectedArchiveTitleID)
+        }
         if let sfoURL, let sfoID = MobileLibraryFormat.sfoString("TITLE_ID", at: sfoURL), afterSet.contains(sfoID) {
             saveMappedTitleID(sfoID, for: romKey)
             return .success(sfoID)
@@ -882,10 +809,11 @@ private final class VitaSession: NSObject, ObservableObject {
         return .failure(Vita3KBridge.Failure("游戏已安装但无法识别 Title ID，请确认文件包含有效的 sce_sys/param.sfo。"))
     }
 
+    private nonisolated static let titleIDExtractRegex = try! NSRegularExpression(pattern: #"\b([A-Z]{4}[0-9]{5})\b"#)
+
     private nonisolated static func extractTitleID(from text: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: #"\b([A-Z]{4}[0-9]{5})\b"#) else { return nil }
         let range = NSRange(text.startIndex..., in: text)
-        guard let match = regex.firstMatch(in: text, range: range),
+        guard let match = titleIDExtractRegex.firstMatch(in: text, range: range),
               let r = Range(match.range(at: 1), in: text) else { return nil }
         return String(text[r])
     }
@@ -975,23 +903,39 @@ private final class VitaSession: NSObject, ObservableObject {
         }
     }
 
-    func installFirmware(from url: URL) -> String {
-        guard let bridge else { return "PS Vita 引擎尚未初始化。" }
-        let stagingDir = URL(fileURLWithPath: bridge.stagingPath(), isDirectory: true)
-        let staged = stagingDir.appendingPathComponent("fw-\(UUID().uuidString)-\(url.lastPathComponent)")
-        do {
-            try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-            try FileManager.default.copyItem(at: url, to: staged)
-        } catch {
-            return "复制固件失败：\(error.localizedDescription)"
+    func installFirmwareAsync(from url: URL, onComplete: @escaping @MainActor (String) -> Void) {
+        guard let bridge else {
+            onComplete("PS Vita 引擎尚未初始化。")
+            return
         }
-        defer { try? FileManager.default.removeItem(at: staged) }
-        let (rc, report) = bridge.install(stagedPath: staged.path, replaceExisting: true)
-        firmwareInstalled = (bridge.sessionFirmwareMask() & 0b010) != 0
-        if rc == 0 {
-            return "固件已安装成功！重新启动游戏即可生效。"
+        starting = true
+        statusText = "正在导入并安装 PS Vita 系统固件…"
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            let stagingDir = URL(fileURLWithPath: bridge.stagingPath(), isDirectory: true)
+            let staged = stagingDir.appendingPathComponent("fw-\(UUID().uuidString)-\(url.lastPathComponent)")
+            let message: String
+            do {
+                try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                try FileManager.default.copyItem(at: url, to: staged)
+                defer { try? FileManager.default.removeItem(at: staged) }
+                let (rc, report) = bridge.install(stagedPath: staged.path, replaceExisting: true)
+                if rc == 0 {
+                    message = "固件已安装成功！重新启动游戏即可生效。"
+                } else {
+                    message = "固件安装失败（错误码 \(rc)）：\(report)"
+                }
+            } catch {
+                message = "复制固件失败：\(error.localizedDescription)"
+            }
+            let installed = (bridge.sessionFirmwareMask() & 0b010) != 0
+            await MainActor.run { [weak self] in
+                self?.firmwareInstalled = installed
+                self?.starting = false
+                onComplete(message)
+            }
         }
-        return "固件安装失败（错误码 \(rc)）：\(report)"
     }
 
     func clearShaderCache() {
@@ -1449,9 +1393,9 @@ struct VitaPlayer: View {
         .fileImporter(isPresented: $importingFirmware, allowedContentTypes: [.data]) { result in
             do {
                 let url = try result.get()
-                let access = url.startAccessingSecurityScopedResource()
-                defer { if access { url.stopAccessingSecurityScopedResource() } }
-                noticeText = session.installFirmware(from: url)
+                session.installFirmwareAsync(from: url) { message in
+                    noticeText = message
+                }
             } catch {
                 noticeText = error.localizedDescription
             }

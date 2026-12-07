@@ -212,7 +212,10 @@ struct PhoneLibrary {
     }
 
     func createFolders() throws {
-        try GameSaveLayout.evacuateSwitchCaches(saveRoot: root.appendingPathComponent("save"), cache: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("GameCenter/SaveRepair"))
+        let repairCache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("GameCenter/SaveRepair")
+        let saveRoot = root.appendingPathComponent("save")
+        _ = try? GameSaveLayout.repairEmbeddedCoreSaveFolders(saveRoot: saveRoot, cache: repairCache)
+        try GameSaveLayout.evacuateSwitchCaches(saveRoot: saveRoot, cache: repairCache)
         migrateLegacyDirectories()
         let fm = FileManager.default
         for folder in [switchRoot, GameSaveLayout.folder(root: root, platform: "switch"), documents.appendingPathComponent("Export")] {
@@ -323,13 +326,13 @@ struct PhoneLibrary {
                         let fwDir = bios.appendingPathComponent(psv.folder, isDirectory: true)
                         try FileManager.default.createDirectory(at: fwDir, withIntermediateDirectories: true)
                         let destName = upperName.contains("PSP2") ? "PSP2UPDAT.PUP" : "PSVUPDAT.PUP"
-                        try Data(contentsOf: source).write(to: fwDir.appendingPathComponent(destName), options: .atomic)
+                        try Self.copyReplacing(from: source, to: fwDir.appendingPathComponent(destName))
                     } else if ext == "pup", let ps3,
                        platform?.runtime == "rpcs3" || upperName.contains("PS3") || platform == nil {
                         let fwDir = bios.appendingPathComponent(ps3.folder, isDirectory: true)
                         try FileManager.default.createDirectory(at: fwDir, withIntermediateDirectories: true)
                         let dest = fwDir.appendingPathComponent("PS3UPDAT.PUP")
-                        try Data(contentsOf: source).write(to: dest, options: .atomic)
+                        try Self.copyReplacing(from: source, to: dest)
                     } else if ["rom0", "rom1", "rom2", "erom", "mec", "nvm"].contains(ext)
                                 || (ext == "bin" && upperName.hasPrefix("SCPH")) {
                         let fileSize = (try? source.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
@@ -339,7 +342,7 @@ struct PhoneLibrary {
                             : bios.appendingPathComponent("ps1", isDirectory: true)
                         try FileManager.default.createDirectory(at: biosTarget, withIntermediateDirectories: true)
                         let destName = isPS2BIOS ? source.lastPathComponent : source.lastPathComponent.lowercased()
-                        try Data(contentsOf: source).write(to: biosTarget.appendingPathComponent(destName), options: .atomic)
+                        try Self.copyReplacing(from: source, to: biosTarget.appendingPathComponent(destName))
                     } else if ["rap", "dkey", "key"].contains(ext), let ps3,
                               platform == nil || platform?.runtime == "rpcs3" {
                         let dir = romFolder(ps3)
@@ -388,6 +391,18 @@ struct PhoneLibrary {
             }
         }
         return failures.isEmpty ? nil : failures.joined(separator: "\n")
+    }
+
+    private static func copyReplacing(from source: URL, to destination: URL) throws {
+        let fm = FileManager.default
+        let temp = destination.deletingLastPathComponent().appendingPathComponent(".tmp-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: temp) }
+        try fm.copyItem(at: source, to: temp)
+        if fm.fileExists(atPath: destination.path) {
+            _ = try fm.replaceItemAt(destination, withItemAt: temp)
+        } else {
+            try fm.moveItem(at: temp, to: destination)
+        }
     }
 
     private func copyROM(_ source: URL, platform: Format.Platform) throws {

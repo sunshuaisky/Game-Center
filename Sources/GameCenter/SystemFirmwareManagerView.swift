@@ -4,7 +4,9 @@ import UniformTypeIdentifiers
 
 struct SystemFirmwareManagerView: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var statuses: [SystemFileRestorer.StatusSnapshot] = SystemFileRestorer.allStatuses()
+    @State private var statuses: [SystemFileRestorer.StatusSnapshot] = SystemFileRestorer.ConsoleTarget.allCases.map {
+        SystemFileRestorer.StatusSnapshot.placeholder(for: $0)
+    }
     @State private var busyTarget: SystemFileRestorer.ConsoleTarget?
     @State private var bannerMessage: String?
     @State private var bannerIsError = false
@@ -142,7 +144,7 @@ struct SystemFirmwareManagerView: View {
                     }
                 } else {
                     HStack(spacing: 8) {
-                        if FileManager.default.fileExists(atPath: snapshot.managedDirectory.path) {
+                        if snapshot.managedDirectoryExists {
                             Button {
                                 NSWorkspace.shared.open(snapshot.managedDirectory)
                             } label: {
@@ -185,7 +187,12 @@ struct SystemFirmwareManagerView: View {
     }
 
     private func refreshStatuses() {
-        statuses = SystemFileRestorer.allStatuses()
+        Task.detached(priority: .userInitiated) {
+            let loaded = SystemFileRestorer.allStatuses()
+            await MainActor.run {
+                statuses = loaded
+            }
+        }
     }
 
     private func chooseAndImport(for target: SystemFileRestorer.ConsoleTarget) {

@@ -180,11 +180,11 @@ enum GamePlatform: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    static func detect(for url: URL, under root: URL) -> GamePlatform? {
-        let rootComponents = root.standardizedFileURL.pathComponents
+    static func detect(for url: URL, under root: URL, rootComponents: [String]? = nil) -> GamePlatform? {
+        let rootParts = rootComponents ?? root.standardizedFileURL.pathComponents
         let fileComponents = url.deletingLastPathComponent().standardizedFileURL.pathComponents
-        guard fileComponents.starts(with: rootComponents) else { return nil }
-        let relativeDirectories = fileComponents.dropFirst(rootComponents.count)
+        guard fileComponents.starts(with: rootParts) else { return nil }
+        let relativeDirectories = fileComponents.dropFirst(rootParts.count)
         func platform(for name: String) -> GamePlatform? {
             let key = name.lowercased()
             return folderNames[key] ?? GamePlatform(rawValue: key)
@@ -272,35 +272,49 @@ private final class GameBookmarkCache: @unchecked Sendable {
     }
 
     static let shared = GameBookmarkCache()
+    private static let isSandboxed = ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil
     private let lock = NSLock()
     private var entries: [Data: Entry] = [:]
+    private var negativeDeadlines: [Data: UInt64] = [:]
 
     func entry(for bookmark: Data) throws -> Entry {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         if let cached = entries[bookmark] {
             lock.unlock()
             return cached
+        }
+        if let retryAfter = negativeDeadlines[bookmark], nowNs < retryAfter {
+            lock.unlock()
+            throw CocoaError(.fileNoSuchFile)
         }
         lock.unlock()
 
         var isStale = false
         let url: URL
         do {
-            url = try URL(
-                resolvingBookmarkData: bookmark,
-                options: [.withSecurityScope],
-                relativeTo: nil,
-                bookmarkDataIsStale: &isStale
-            )
+            if Self.isSandboxed {
+                do {
+                    url = try URL(resolvingBookmarkData: bookmark, options: [.withSecurityScope], relativeTo: nil, bookmarkDataIsStale: &isStale)
+                } catch {
+                    url = try URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale)
+                }
+            } else {
+                // Non-sandboxed runs resolve plain bookmarks directly without a failing security-scope syscall first.
+                do {
+                    url = try URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale)
+                } catch {
+                    url = try URL(resolvingBookmarkData: bookmark, options: [.withSecurityScope], relativeTo: nil, bookmarkDataIsStale: &isStale)
+                }
+            }
         } catch {
-            // SwiftPM Debug runs are not sandboxed. Bookmarks created by the
-            // library picker may therefore resolve without a security scope.
-            url = try URL(
-                resolvingBookmarkData: bookmark,
-                options: [],
-                relativeTo: nil,
-                bookmarkDataIsStale: &isStale
-            )
+            lock.lock()
+            if negativeDeadlines.count > 1024 {
+                negativeDeadlines.removeAll(keepingCapacity: true)
+            }
+            negativeDeadlines[bookmark] = nowNs &+ 5_000_000_000
+            lock.unlock()
+            throw error
         }
         let ext = url.pathExtension.lowercased()
         let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
@@ -313,6 +327,7 @@ private final class GameBookmarkCache: @unchecked Sendable {
         let resolved = Entry(url: url, displayTitle: derived, isAppBundle: ext == "app")
 
         lock.lock()
+        negativeDeadlines.removeValue(forKey: bookmark)
         if entries.count > 2048 {
             entries.removeAll(keepingCapacity: true)
         }

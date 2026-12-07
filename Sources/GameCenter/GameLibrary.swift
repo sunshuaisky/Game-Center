@@ -76,13 +76,18 @@ final class GameLibrary: ObservableObject {
             }
         }
         let stagedSource = stagingCandidates.first { Self.isSwitchBuildSource($0) && fileManager.fileExists(atPath: $0.path) }
-        let candidates = GameDirectoryScanner.scan(root: root)
-
-        let wanted = Set([game.title, game.metadataTitle].compactMap { $0 }.map(Self.normalizedGameName))
-        let source = stagedSource ?? candidates.first { candidate in
-            fileManager.fileExists(atPath: candidate.path)
-                && GamePlatform.detect(for: candidate, under: root) == game.platform
-                && wanted.contains(Self.normalizedGameName(candidate.deletingPathExtension().lastPathComponent))
+        let source: URL?
+        if let stagedSource {
+            source = stagedSource
+        } else {
+            let candidates = GameDirectoryScanner.scan(root: root)
+            let rootComponents = root.standardizedFileURL.pathComponents
+            let wanted = Set([game.title, game.metadataTitle].compactMap { $0 }.map(Self.normalizedGameName))
+            source = candidates.first { candidate in
+                fileManager.fileExists(atPath: candidate.path)
+                    && GamePlatform.detect(for: candidate, under: root, rootComponents: rootComponents) == game.platform
+                    && wanted.contains(Self.normalizedGameName(candidate.deletingPathExtension().lastPathComponent))
+            }
         }
         guard let source else { return nil }
 
@@ -694,8 +699,9 @@ enum GameDirectoryScanner {
         var switchWithoutIDs: [(path: String, url: URL)] = []
         var bestByTitleID: [String: (path: String, url: URL, priority: Int)] = [:]
 
+        let rootComponents = root.standardizedFileURL.pathComponents
         for (path, url) in byPath {
-            if GamePlatform.detect(for: url, under: root) == .switchConsole {
+            if GamePlatform.detect(for: url, under: root, rootComponents: rootComponents) == .switchConsole {
                 if let id = switchTitleID(url) {
                     let priority = switchPriority(url)
                     if let current = bestByTitleID[id], current.priority <= priority { continue }
@@ -749,6 +755,9 @@ enum GameDirectoryScanner {
 
     static func scan(root: URL) -> [URL] {
         var results: [URL] = []
+        let standardizedRoot = root.standardizedFileURL
+        let rootPath = standardizedRoot.path
+        let rootComponents = standardizedRoot.pathComponents
         var pendingDirectories = [root]
         var visitedDirectories = Set<String>()
 
@@ -761,32 +770,33 @@ enum GameDirectoryScanner {
                     options: [.skipsHiddenFiles]
                   ) else { continue }
 
+            let isRootDirectory = (directoryPath == rootPath)
+            let isSwitchParent = (directory.lastPathComponent.lowercased() == "switch")
+
             for url in children {
                 let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
                 let fileExtension = url.pathExtension.lowercased()
                 if fileExtension == "app", values?.isDirectory == true,
-                   GamePlatform.detect(for: url, under: root) != nil {
+                   GamePlatform.detect(for: url, under: root, rootComponents: rootComponents) != nil {
                     results.append(url)
                     continue
                 }
 
                 guard values?.isSymbolicLink != true else { continue }
                 if values?.isDirectory == true {
-                    if ["build", "runtime", "ios"].contains(url.lastPathComponent.lowercased()),
-                       url.deletingLastPathComponent().lastPathComponent.lowercased() == "switch" {
+                    let lowerName = url.lastPathComponent.lowercased()
+                    if isSwitchParent && (lowerName == "build" || lowerName == "runtime" || lowerName == "ios") {
                         continue
                     }
-                    if directory.standardizedFileURL.path == root.standardizedFileURL.path && url.lastPathComponent.lowercased() == "save" { continue }
-                    if let platform = GamePlatform.detect(for: url, under: root), GamePlatform.macSystems[platform] != nil {
-                        results.append(url)
-                        continue
+                    if isRootDirectory && lowerName == "save" { continue }
+                    if let platform = GamePlatform.detect(for: url, under: root, rootComponents: rootComponents) {
+                        if GamePlatform.macSystems[platform] != nil || platform == .switchConsole {
+                            results.append(url)
+                            continue
+                        }
                     }
-                    if GamePlatform.detect(for: url, under: root) == .switchConsole && GamePlatform.isSwitch2DumpFolder(url) {
-                        results.append(url)
-                    } else {
-                        pendingDirectories.append(url)
-                    }
-                } else if GamePlatform.detect(for: url, under: root) != nil {
+                    pendingDirectories.append(url)
+                } else if GamePlatform.detect(for: url, under: root, rootComponents: rootComponents) != nil {
                     results.append(url)
                 }
             }
@@ -805,6 +815,7 @@ private final class MetadataTraceLog: @unchecked Sendable {
     private let queue = DispatchQueue(label: "GameCenter.MetadataTrace")
     private let formatter = ISO8601DateFormatter()
     private var opened = false
+    private var fileHandle: FileHandle?
     private var bytes = 0
 
     @Sendable static func write(_ message: String) {
@@ -816,15 +827,23 @@ private final class MetadataTraceLog: @unchecked Sendable {
             if !opened {
                 try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try? Data().write(to: url, options: .atomic)
+                fileHandle = try? FileHandle(forWritingTo: url)
                 opened = true
             }
             guard bytes < 1_000_000,
-                  let line = (formatter.string(from: .now) + " " + message + "\n").data(using: .utf8),
-                  let handle = try? FileHandle(forWritingTo: url) else { return }
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: line)
-            bytes += line.count
+                  let handle = fileHandle,
+                  let line = (formatter.string(from: .now) + " " + message + "\n").data(using: .utf8) else { return }
+            do {
+                try handle.write(contentsOf: line)
+                bytes += line.count
+                if bytes >= 1_000_000 {
+                    try? handle.close()
+                    fileHandle = nil
+                }
+            } catch {
+                try? handle.close()
+                fileHandle = nil
+            }
         }
     }
 }

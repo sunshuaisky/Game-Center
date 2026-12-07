@@ -7,6 +7,7 @@ enum GameTitleMatcher {
     private static let bracketRegex = try! NSRegularExpression(pattern: #"\([^)]*\)|\[[^\]]*\]|（[^）]*）|【[^】]*】"#)
     private static let simplifiedTransform = StringTransform("Traditional-Simplified")
     private static let posixLocale = Locale(identifier: "en_US_POSIX")
+    private static let nonAlphanumerics = CharacterSet.alphanumerics.inverted
     private static let ignoredWords: Set<String> = ["the", "a", "an", "version", "edition", "game", "gba", "nds"]
 
     /// Regional Chinese franchise/subtitle canonicalizations so mainland, HK, and TW
@@ -57,7 +58,7 @@ enum GameTitleMatcher {
             }
         }
         title = title.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: posixLocale)
-        return title.components(separatedBy: CharacterSet.alphanumerics.inverted)
+        return title.components(separatedBy: nonAlphanumerics)
             .filter { !$0.isEmpty && !ignoredWords.contains($0) }.joined(separator: " ")
     }
 

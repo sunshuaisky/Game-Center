@@ -98,6 +98,8 @@ enum MacEmbeddedSaveBridge {
 
         case .psp:
             // PPSSPP libretro reads PPSSPP assets from `<systemDir>/PPSSPP` and writes PSP saves under `<saveDir>/PSP/SAVEDATA`.
+            // Keep `<saveDir>` in CoreSystem/psp (outside `save/`) and link `PSP/SAVEDATA` -> `save/psp/SAVEDATA`
+            // so `save/` stays 100% symlink-free for iCloud Save Sync.
             let pspAssetsDest = defaultSystemDir.appendingPathComponent("PPSSPP", isDirectory: true)
             if !fm.fileExists(atPath: pspAssetsDest.path),
                let bundledPSP = MacCoreCatalog.bundledSystemAssetsDirectory(for: "PSP") {
@@ -106,33 +108,40 @@ enum MacEmbeddedSaveBridge {
                     try? fm.copyItem(at: bundledAssets, to: pspAssetsDest)
                 }
             }
-            let pspDir = platformFolder.appendingPathComponent("PSP", isDirectory: true)
-            try fm.createDirectory(at: pspDir, withIntermediateDirectories: true)
+            let cachesDir = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("GameCenter/SaveRepair", isDirectory: true)
+            _ = try? GameSaveLayout.repairEmbeddedCoreSaveFolders(saveRoot: saveRoot, cache: cachesDir)
             let savedataTarget = platformFolder.appendingPathComponent("SAVEDATA", isDirectory: true)
             try fm.createDirectory(at: savedataTarget, withIntermediateDirectories: true)
-            let nestedSavedata = pspDir.appendingPathComponent("SAVEDATA", isDirectory: true)
+            let pspRuntimeDir = defaultSystemDir.appendingPathComponent("PSP", isDirectory: true)
+            try fm.createDirectory(at: pspRuntimeDir, withIntermediateDirectories: true)
+            let nestedSavedata = pspRuntimeDir.appendingPathComponent("SAVEDATA", isDirectory: true)
+            try? GameSaveLayout.migrate(nestedSavedata, to: savedataTarget, saveRoot: saveRoot)
             if !fm.fileExists(atPath: nestedSavedata.path), (try? fm.destinationOfSymbolicLink(atPath: nestedSavedata.path)) == nil {
                 try? GameSaveLayout.createAlias(at: nestedSavedata, to: savedataTarget)
             }
             return EmbeddedSaveContext(
                 systemDir: defaultSystemDir,
-                saveDir: platformFolder,
+                saveDir: defaultSystemDir,
                 batteryURL: nil,
                 statesDir: statesDir
             )
 
         case .threeDS:
-            // Azahar libretro stores `sdmc/` and `nand/` under `<saveDir>/Citra` (or `<saveDir>/Azahar`).
-            // Link `sdmc` and `nand` directly to `save/3ds/{sdmc,nand}` so desktop Azahar saves stay shared.
+            // Azahar libretro stores `sdmc/`, `nand/`, `shaders/`, and `sysdata/` under `<saveDir>/{Azahar,Citra}`.
+            // Host `<saveDir>` in CoreSystem/3ds (outside `save/`) and alias `{sdmc,nand}` -> `save/3ds/{sdmc,nand}`
+            // so desktop Azahar and iCloud Save Sync share `save/3ds/{sdmc,nand}` without symlinks inside `save/`.
+            let cachesDir = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("GameCenter/SaveRepair", isDirectory: true)
+            _ = try? GameSaveLayout.repairEmbeddedCoreSaveFolders(saveRoot: saveRoot, cache: cachesDir)
             for sub in ["sdmc", "nand"] {
                 try fm.createDirectory(at: platformFolder.appendingPathComponent(sub, isDirectory: true), withIntermediateDirectories: true)
             }
             for coreFolderName in ["Azahar", "Citra"] {
-                let coreFolder = platformFolder.appendingPathComponent(coreFolderName, isDirectory: true)
+                let coreFolder = defaultSystemDir.appendingPathComponent(coreFolderName, isDirectory: true)
                 try fm.createDirectory(at: coreFolder, withIntermediateDirectories: true)
                 for sub in ["sdmc", "nand"] {
                     let linkURL = coreFolder.appendingPathComponent(sub, isDirectory: true)
                     let target = platformFolder.appendingPathComponent(sub, isDirectory: true)
+                    try? GameSaveLayout.migrate(linkURL, to: target, saveRoot: saveRoot)
                     if !fm.fileExists(atPath: linkURL.path), (try? fm.destinationOfSymbolicLink(atPath: linkURL.path)) == nil {
                         try? GameSaveLayout.createAlias(at: linkURL, to: target)
                     }
@@ -140,13 +149,14 @@ enum MacEmbeddedSaveBridge {
             }
             return EmbeddedSaveContext(
                 systemDir: defaultSystemDir,
-                saveDir: platformFolder,
+                saveDir: defaultSystemDir,
                 batteryURL: nil,
                 statesDir: statesDir
             )
 
         case .wii:
-            // Seed Dolphin `dolphin-emu/Sys` data into systemDir if bundled.
+            // Seed Dolphin `dolphin-emu/Sys` data into systemDir if bundled, and keep Dolphin's `User/`
+            // runtime tree in CoreSystem/wii (outside `save/`) with `{GC,Wii}` linked to `save/wii/{GC,Wii}`.
             let sysDest = defaultSystemDir.appendingPathComponent("dolphin-emu/Sys", isDirectory: true)
             if !fm.fileExists(atPath: sysDest.path),
                let bundledWii = MacCoreCatalog.bundledSystemAssetsDirectory(for: "Wii") {
@@ -156,19 +166,22 @@ enum MacEmbeddedSaveBridge {
                     try? fm.copyItem(at: bundledSys, to: sysDest)
                 }
             }
-            let userRoot = platformFolder.appendingPathComponent("User", isDirectory: true)
+            let cachesDir = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("GameCenter/SaveRepair", isDirectory: true)
+            _ = try? GameSaveLayout.repairEmbeddedCoreSaveFolders(saveRoot: saveRoot, cache: cachesDir)
+            let userRoot = defaultSystemDir.appendingPathComponent("User", isDirectory: true)
             try fm.createDirectory(at: userRoot, withIntermediateDirectories: true)
             for sub in ["GC", "Wii"] {
                 let canonical = platformFolder.appendingPathComponent(sub, isDirectory: true)
                 try fm.createDirectory(at: canonical, withIntermediateDirectories: true)
                 let linkURL = userRoot.appendingPathComponent(sub, isDirectory: true)
+                try? GameSaveLayout.migrate(linkURL, to: canonical, saveRoot: saveRoot)
                 if !fm.fileExists(atPath: linkURL.path), (try? fm.destinationOfSymbolicLink(atPath: linkURL.path)) == nil {
                     try? GameSaveLayout.createAlias(at: linkURL, to: canonical)
                 }
             }
             return EmbeddedSaveContext(
                 systemDir: defaultSystemDir,
-                saveDir: platformFolder,
+                saveDir: defaultSystemDir,
                 batteryURL: nil,
                 statesDir: statesDir
             )

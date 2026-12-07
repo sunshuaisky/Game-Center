@@ -23,6 +23,16 @@ final class CloudSaveDirectorySync {
         let date: Date
         let size: Int
     }
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+    private static func hexEncode(_ data: Data) -> String {
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(data.count * 2)
+        for b in data {
+            bytes.append(hexDigits[Int(b >> 4)])
+            bytes.append(hexDigits[Int(b & 0x0f)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
     private static let lock = NSLock()
     private let fm = FileManager.default
 
@@ -36,11 +46,16 @@ final class CloudSaveDirectorySync {
         }
         try fm.createDirectory(at: local, withIntermediateDirectories: true)
         try fm.createDirectory(at: cloud, withIntermediateDirectories: true)
-        try repairSwitchFolders(local)
-        _ = try downloadedFiles(cloud, progress: progress)
-        try repairSwitchFolders(cloud)
+        _ = try repairSaveTree(local)
+        let initialCloudFiles = try downloadedFiles(cloud, progress: progress)
+        let cloudModified = try repairSaveTree(cloud)
+        let cloudFiles: [String: File]
+        if cloudModified || fm.fileExists(atPath: cloud.appendingPathComponent("switch").path) {
+            cloudFiles = try downloadedFiles(cloud, progress: progress)
+        } else {
+            cloudFiles = initialCloudFiles
+        }
         let localFiles = try files(local, macBatteryNames: macBatteryNames)
-        let cloudFiles = try downloadedFiles(cloud, progress: progress)
         let batch = UUID().uuidString
         var result = try syncSwitch(local: local, cloud: cloud, localFiles: localFiles, cloudFiles: cloudFiles, batch: batch, transfer: switchTransfer)
         if switchTransfer != nil { return result }
@@ -48,7 +63,7 @@ final class CloudSaveDirectorySync {
             if path.hasPrefix("switch/") { continue }
             let a = localFiles[path], b = cloudFiles[path]
             if let a, let b {
-                if try digest(a) == digest(b) { result.unchanged += 1; continue }
+                if a.size == b.size, try digest(a) == digest(b) { result.unchanged += 1; continue }
                 // Identical dates do not identify a winner. Leave both versions
                 // untouched and make the exception visible instead of guessing.
                 if a.date == b.date { result.sameDateConflicts.append(path); continue }
@@ -81,17 +96,32 @@ final class CloudSaveDirectorySync {
     /// snapshot. Per-file merging can combine an empty index with valid slots.
     private func syncSwitch(local: URL, cloud: URL, localFiles: [String: File], cloudFiles: [String: File], batch: String, transfer: SwitchTransfer?) throws -> Result {
         var result = Result()
-        let paths = Set(localFiles.keys).union(cloudFiles.keys).filter { $0.hasPrefix("switch/") }
-        let titles = Set(paths.compactMap { path -> String? in
-            let parts = path.split(separator: "/"); return parts.count >= 3 ? String(parts[1]) : nil
-        })
+        var localByTitle: [String: [String: File]] = [:]
+        var cloudByTitle: [String: [String: File]] = [:]
+        var titles = Set<String>()
+        for (path, file) in localFiles where path.hasPrefix("switch/") {
+            let parts = path.split(separator: "/", maxSplits: 2)
+            if parts.count >= 3 {
+                let title = String(parts[1])
+                titles.insert(title)
+                localByTitle[title, default: [:]][path] = file
+            }
+        }
+        for (path, file) in cloudFiles where path.hasPrefix("switch/") {
+            let parts = path.split(separator: "/", maxSplits: 2)
+            if parts.count >= 3 {
+                let title = String(parts[1])
+                titles.insert(title)
+                cloudByTitle[title, default: [:]][path] = file
+            }
+        }
         if let transfer, !titles.contains(transfer.title) { throw Failure("这款游戏还没有可以传输的存档。") }
         for title in titles.sorted() where transfer == nil || transfer?.title == title {
             let prefix = "switch/" + title + "/"
-            let a = localFiles.filter { $0.key.hasPrefix(prefix) }
-            let b = cloudFiles.filter { $0.key.hasPrefix(prefix) }
+            let a = localByTitle[title] ?? [:]
+            let b = cloudByTitle[title] ?? [:]
             func hashes(_ files: [String: File]) throws -> [String: String] {
-                try files.mapValues { try digest($0).map { String(format: "%02x", $0) }.joined() }
+                try files.mapValues { Self.hexEncode(try digest($0)) }
             }
             let ah = try hashes(a), bh = try hashes(b)
             let remoteCommit = cloud.appendingPathComponent(prefix + commitName)
@@ -151,7 +181,7 @@ final class CloudSaveDirectorySync {
                 try fm.copyItem(at: file.url, to: target)
                 let values = try target.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
                 guard let date = values.contentModificationDate, let size = values.fileSize,
-                      try digest(File(url: target, date: date, size: size)).map({ String(format: "%02x", $0) }).joined() == expected[path] else {
+                      Self.hexEncode(try digest(File(url: target, date: date, size: size))) == expected[path] else {
                     throw Failure("Switch 存档复制校验失败，原进度已保留。")
                 }
             }
@@ -187,18 +217,22 @@ final class CloudSaveDirectorySync {
         return result
     }
 
-    private func repairSwitchFolders(_ root: URL) throws {
-        try GameSaveLayout.evacuateSwitchCaches(saveRoot: root, cache: fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("GameCenter/SaveRepair"))
+    @discardableResult
+    private func repairSaveTree(_ root: URL) throws -> Bool {
+        let repairCache = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("GameCenter/SaveRepair")
+        let repairedEmbedded = try GameSaveLayout.repairEmbeddedCoreSaveFolders(saveRoot: root, cache: repairCache)
+        try GameSaveLayout.evacuateSwitchCaches(saveRoot: root, cache: repairCache)
         let directory = root.appendingPathComponent("switch")
-        guard fm.fileExists(atPath: directory.path) else { return }
+        guard fm.fileExists(atPath: directory.path) else { return repairedEmbedded }
         for folder in try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) {
             if folder.lastPathComponent.hasPrefix(".") { continue }
             let values = try folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             guard values.isSymbolicLink != true else { throw Failure("Switch 存档目录包含别名，已停止同步。") }
             if values.isDirectory == true {
-                try GameSaveLayout.prepareSwitchFolder(folder, cache: fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("GameCenter/SaveRepair/" + folder.lastPathComponent))
+                try GameSaveLayout.prepareSwitchFolder(folder, cache: repairCache.appendingPathComponent(folder.lastPathComponent))
             }
         }
+        return true
     }
 
     private struct DownloadPending: Error { let count: Int }

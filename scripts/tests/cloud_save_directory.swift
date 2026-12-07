@@ -130,6 +130,41 @@ import Foundation
         do { _ = try sync.sync(local: mac, cloud: cloud); preconditionFailure("Partial Switch snapshot must be rejected") } catch {}
         check((try read(mac, coherent + "save/progress")) == "mac continuation")
         try write(cloud, coherent + "save/progress", "mac continuation", old)
+        // Legacy embedded-core internal symlinks (e.g. 3ds/Azahar/sdmc -> ../sdmc, psp/PSP/SAVEDATA, wii/User/GC)
+        // must be healed automatically before sync without uploading shader caches or keys, while keeping real saves intact.
+        let threeDSSave = "3ds/sdmc/Nintendo 3DS/00000000/title/00040000/0011c400/data/00000001.sav"
+        try write(phone, threeDSSave, "3DS Omega Ruby save", newer)
+        try write(phone, "3ds/Azahar/shaders/vulkan.bin", "shader-cache", newer)
+        try write(phone, "3ds/Azahar/sysdata/aes_keys.txt", "slot0x25KeyX=00", newer)
+        for flavor in ["Azahar", "Citra"] {
+            let flavorDir = phone.appendingPathComponent("3ds/\(flavor)", isDirectory: true)
+            try fm.createDirectory(at: flavorDir, withIntermediateDirectories: true)
+            for sub in ["sdmc", "nand"] {
+                let target = phone.appendingPathComponent("3ds/\(sub)", isDirectory: true)
+                try fm.createDirectory(at: target, withIntermediateDirectories: true)
+                try GameSaveLayout.createAlias(at: flavorDir.appendingPathComponent(sub), to: target)
+            }
+        }
+        try write(mac, "psp/SAVEDATA/ULES00125/DATA.BIN", "PSP save payload", newer)
+        try fm.createDirectory(at: mac.appendingPathComponent("psp/PSP"), withIntermediateDirectories: true)
+        try GameSaveLayout.createAlias(at: mac.appendingPathComponent("psp/PSP/SAVEDATA"), to: mac.appendingPathComponent("psp/SAVEDATA"))
+        try write(mac, "wii/GC/MemoryCardA.USA.raw", "GC memcard", newer)
+        try write(mac, "wii/User/Cache/dolphin.cache", "dolphin-cache", newer)
+        try GameSaveLayout.createAlias(at: mac.appendingPathComponent("wii/User/GC"), to: mac.appendingPathComponent("wii/GC"))
+
+        _ = try sync.sync(local: phone, cloud: cloud)
+        _ = try sync.sync(local: mac, cloud: cloud, macBatteryNames: true)
+        _ = try sync.sync(local: phone, cloud: cloud)
+        check((try read(mac, threeDSSave)) == "3DS Omega Ruby save")
+        check((try read(phone, "psp/SAVEDATA/ULES00125/DATA.BIN")) == "PSP save payload")
+        check((try read(phone, "wii/GC/MemoryCardA.USA.raw")) == "GC memcard")
+        check(!fm.fileExists(atPath: phone.appendingPathComponent("3ds/Azahar").path))
+        check(!fm.fileExists(atPath: phone.appendingPathComponent("3ds/Citra").path))
+        check(!fm.fileExists(atPath: cloud.appendingPathComponent("3ds/Azahar").path))
+        check(!fm.fileExists(atPath: mac.appendingPathComponent("psp/PSP").path))
+        check(!fm.fileExists(atPath: mac.appendingPathComponent("wii/User").path))
+
+        // External symlinks pointing outside `save/` must still be rejected!
         let link = phone.appendingPathComponent("unsafe")
         try fm.createSymbolicLink(at: link, withDestinationURL: base)
         do { _ = try sync.sync(local: phone, cloud: cloud); preconditionFailure("Symlinks must be rejected") } catch {}

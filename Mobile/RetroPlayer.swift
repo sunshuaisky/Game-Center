@@ -563,6 +563,37 @@ private final class RetroSession: NSObject, ObservableObject {
     private var sampleRate = 0.0
     private var nextFrame = 0.0
     private let audioSink = RetroAudioSink()
+    private weak var cachedController: GCController?
+    private var controllerObservers: [NSObjectProtocol] = []
+
+    override init() {
+        super.init()
+        cachedController = GCController.current ?? GCController.controllers().first
+        let nc = NotificationCenter.default
+        controllerObservers = [
+            nc.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.cachedController = GCController.current ?? GCController.controllers().first
+                }
+            },
+            nc.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.cachedController = GCController.current ?? GCController.controllers().first
+                }
+            },
+            nc.addObserver(forName: .GCControllerDidBecomeCurrent, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated {
+                    self?.cachedController = (note.object as? GCController) ?? GCController.current ?? GCController.controllers().first
+                }
+            }
+        ]
+    }
+
+    deinit {
+        for observer in controllerObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     func start(rom: PhoneLibrary.ROM, library: PhoneLibrary, performanceMode: Int, threeDSLayout: String, landscape: Bool) {
         guard !opened, !starting else { return }
@@ -607,12 +638,16 @@ private final class RetroSession: NSObject, ObservableObject {
                 let saves: URL
                 if rom.platform.id == "threeDS" {
                     // 3DS titles share a unified virtual SD card (sdmc) and NAND keyed by Title ID.
-                    // Keep canonical data under Documents/GameLibrary/save/3ds and bridge Azahar/Citra subfolders
-                    // plus any legacy Documents/3DS data so saves stay compatible with iCloud Save Sync.
+                    // Keep canonical data under Documents/GameLibrary/save/3ds/{sdmc,nand} (100% symlink-free
+                    // for iCloud Save Sync), and host Azahar/Citra runtime wrappers outside `save/` in BIOS/3ds/runtime.
                     let fm = FileManager.default
                     let saveRoot = library.root.appendingPathComponent("save", isDirectory: true)
                     let canonical = GameSaveLayout.folder(root: library.root, platform: "threeDS")
+                    let runtimeRoot = library.bios.appendingPathComponent("3ds/runtime", isDirectory: true)
+                    let cachesDir = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("GameCenter/SaveRepair", isDirectory: true)
+                    _ = try? GameSaveLayout.repairEmbeddedCoreSaveFolders(saveRoot: saveRoot, cache: cachesDir)
                     try fm.createDirectory(at: canonical, withIntermediateDirectories: true)
+                    try fm.createDirectory(at: runtimeRoot, withIntermediateDirectories: true)
                     let legacyCitra = library.documents.appendingPathComponent("3DS", isDirectory: true)
                     for sub in ["sdmc", "nand"] {
                         let target = canonical.appendingPathComponent(sub, isDirectory: true)
@@ -622,7 +657,7 @@ private final class RetroSession: NSObject, ObservableObject {
                             try GameSaveLayout.migrate(legacySub, to: target, saveRoot: saveRoot)
                         }
                         for flavor in ["Azahar", "Citra"] {
-                            let flavorRoot = canonical.appendingPathComponent(flavor, isDirectory: true)
+                            let flavorRoot = runtimeRoot.appendingPathComponent(flavor, isDirectory: true)
                             try fm.createDirectory(at: flavorRoot, withIntermediateDirectories: true)
                             let link = flavorRoot.appendingPathComponent(sub, isDirectory: true)
                             try GameSaveLayout.migrate(link, to: target, saveRoot: saveRoot)
@@ -637,9 +672,9 @@ private final class RetroSession: NSObject, ObservableObject {
                         legacyCitra.appendingPathComponent("sysdata/aes_keys.txt")
                     ]
                     if let keySrc = keyCandidates.first(where: { fm.fileExists(atPath: $0.path) }) {
-                        for dir in [canonical.appendingPathComponent("sysdata"),
-                                    canonical.appendingPathComponent("Azahar/sysdata"),
-                                    canonical.appendingPathComponent("Citra/sysdata")] {
+                        for dir in [runtimeRoot.appendingPathComponent("sysdata"),
+                                    runtimeRoot.appendingPathComponent("Azahar/sysdata"),
+                                    runtimeRoot.appendingPathComponent("Citra/sysdata")] {
                             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
                             let dst = dir.appendingPathComponent("aes_keys.txt")
                             if !fm.fileExists(atPath: dst.path) {
@@ -647,7 +682,7 @@ private final class RetroSession: NSObject, ObservableObject {
                             }
                         }
                     }
-                    saves = canonical
+                    saves = runtimeRoot
                 } else {
                     saves = library.saveFolder(rom)
                     try FileManager.default.createDirectory(at: saves, withIntermediateDirectories: true)
@@ -799,7 +834,8 @@ private final class RetroSession: NSObject, ObservableObject {
         var currentAxes = axes
         let currentPointer = pointer
 
-        if let pad = (GCController.current ?? GCController.controllers().first)?.extendedGamepad {
+        let activeController = cachedController
+        if let pad = activeController?.extendedGamepad {
             let lx = pad.leftThumbstick.xAxis.value
             let ly = -pad.leftThumbstick.yAxis.value
             let rx = pad.rightThumbstick.xAxis.value
@@ -815,7 +851,7 @@ private final class RetroSession: NSObject, ObservableObject {
                 if pad.leftThumbstick.xAxis.value < -0.45 { mask |= (1 << 6) }
                 if pad.leftThumbstick.xAxis.value > 0.45 { mask |= (1 << 7) }
             }
-        } else if let micro = (GCController.current ?? GCController.controllers().first)?.microGamepad {
+        } else if let micro = activeController?.microGamepad {
             if micro.buttonA.isPressed { mask |= (1 << 0) }
             if micro.buttonX.isPressed { mask |= (1 << 8) }
             if micro.buttonMenu.isPressed { mask |= (1 << 3) }

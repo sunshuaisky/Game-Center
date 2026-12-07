@@ -1714,40 +1714,50 @@ private struct LibraryView: View {
             selectedROM == nil && !showingSaveSync && !importing && pendingDeleteEntry == nil
         }
         gamepad.onMoveHorizontal = { delta in
-            guard detailEntry == nil, !visibleEntries.isEmpty else { return }
-            let idx = visibleEntries.firstIndex(where: { $0.id == selectedEntry?.id }) ?? 0
-            selectedEntryID = visibleEntries[(idx + delta + visibleEntries.count) % visibleEntries.count].id
+            guard detailEntry == nil else { return }
+            let snapshot = makeSnapshot()
+            let entries = snapshot.visibleEntries
+            guard !entries.isEmpty else { return }
+            let currentID = snapshot.selectedEntry?.id
+            let idx = entries.firstIndex(where: { $0.id == currentID }) ?? 0
+            selectedEntryID = entries[(idx + delta + entries.count) % entries.count].id
         }
         gamepad.onMoveVertical = { delta in
-            guard detailEntry == nil, !visibleEntries.isEmpty else { return }
-            let idx = visibleEntries.firstIndex(where: { $0.id == selectedEntry?.id }) ?? 0
+            guard detailEntry == nil else { return }
+            let snapshot = makeSnapshot()
+            let entries = snapshot.visibleEntries
+            guard !entries.isEmpty else { return }
+            let currentID = snapshot.selectedEntry?.id
+            let idx = entries.firstIndex(where: { $0.id == currentID }) ?? 0
             let next = idx + delta * columnsCount
-            if visibleEntries.indices.contains(next) {
-                selectedEntryID = visibleEntries[next].id
+            if entries.indices.contains(next) {
+                selectedEntryID = entries[next].id
             }
         }
         gamepad.onShiftFilter = { delta in
-            guard detailEntry == nil, !visibleFilters.isEmpty else { return }
-            let idx = visibleFilters.firstIndex(of: activeFilter) ?? 0
+            guard detailEntry == nil else { return }
+            let filters = makeSnapshot().visibleFilters
+            guard !filters.isEmpty else { return }
+            let idx = filters.firstIndex(of: activeFilter) ?? 0
             withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
-                activeFilter = visibleFilters[(idx + delta + visibleFilters.count) % visibleFilters.count]
+                activeFilter = filters[(idx + delta + filters.count) % filters.count]
             }
         }
         gamepad.onPlay = {
             if let entry = detailEntry {
                 detailEntry = nil
                 launchOrInspect(entry)
-            } else if let entry = selectedEntry {
+            } else if let entry = makeSnapshot().selectedEntry {
                 launchOrInspect(entry)
             }
         }
         gamepad.onDetails = {
-            if detailEntry == nil, let entry = selectedEntry {
+            if detailEntry == nil, let entry = makeSnapshot().selectedEntry {
                 detailEntry = entry
             }
         }
         gamepad.onFavorite = {
-            if let entry = detailEntry ?? selectedEntry {
+            if let entry = detailEntry ?? makeSnapshot().selectedEntry {
                 toggleFavorite(entry)
             }
         }
@@ -1769,13 +1779,16 @@ private struct LibraryView: View {
                 return (library, library.roms(), library.switchGames(), error)
             }.value
             (library, roms, switchGames) = (data.0, data.1, data.2)
+            var snapshot = makeSnapshot()
             // If Recent is empty on first launch but user already has games, default to the first non-empty platform.
-            if activeFilter == .recent && visibleEntries.isEmpty,
-               let firstPlatform = allPlatforms.first(where: { count(for: .platform($0.id)) > 0 }) {
+            if activeFilter == .recent && snapshot.visibleEntries.isEmpty,
+               let firstPlatform = allPlatforms.first(where: { snapshot.count(for: .platform($0.id)) > 0 }) {
                 activeFilter = .platform(firstPlatform.id)
+                snapshot = makeSnapshot()
             }
-            if selectedEntryID == nil { selectedEntryID = visibleEntries.first?.id }
-            let snapshot = makeSnapshot()
+            if selectedEntryID == nil {
+                selectedEntryID = snapshot.visibleEntries.first?.id
+            }
             if let selected = snapshot.selectedEntry {
                 metadata.prioritize(lookupTarget(for: selected))
             }

@@ -74,6 +74,15 @@ struct MacEmbeddedSaveTests {
         precondition(fm.fileExists(atPath: ps2Ctx.systemDir.appendingPathComponent("pcsx2/bios/scph39001.bin").path))
         precondition(fm.fileExists(atPath: ps2Ctx.systemDir.appendingPathComponent("pcsx2/memcards").path))
 
+        // Ensure zero symlinks are ever placed inside `root/save/` across all platforms (required by CloudSaveDirectorySync)
+        let saveTree = root.appendingPathComponent("save")
+        if let enumerator = fm.enumerator(at: saveTree, includingPropertiesForKeys: [.isSymbolicLinkKey]) {
+            for case let item as URL in enumerator {
+                let isLink = (try? item.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+                precondition(!isLink, "Symlink found inside save tree: \(item.path)")
+            }
+        }
+
         print("PASS: Phase 1 & Phase 2 save/BIOS routing (GBA, NDS .dsv, PS1, PSP, 3DS, Wii, PS2)")
     }
 }

@@ -130,6 +130,28 @@ private final class PS3Session: NSObject, ObservableObject {
     private var virtualButtons: UInt64 = 0
     private var virtualLeftStick: (Float, Float) = (0, 0)
     private var virtualRightStick: (Float, Float) = (0, 0)
+    private var cachedControllers: [GCController] = []
+    private var controllerObservers: [NSObjectProtocol] = []
+
+    override init() {
+        super.init()
+        cachedControllers = GCController.controllers()
+        let nc = NotificationCenter.default
+        controllerObservers = [
+            nc.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.cachedControllers = GCController.controllers() }
+            },
+            nc.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.cachedControllers = GCController.controllers() }
+            }
+        ]
+    }
+
+    deinit {
+        for observer in controllerObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     private nonisolated static let workerQueue = DispatchQueue(label: "GameCenter.PS3.Worker", qos: .userInitiated)
     private nonisolated static let titleMapDefaultsKey = "phone.ps3.romTitleMap.v1"
@@ -409,10 +431,14 @@ private final class PS3Session: NSObject, ObservableObject {
                 var fw = loadedCore.firmwareVersion()
                 if fw.isEmpty, let pup = Self.discoverPUP(library: library, romURL: romURL) {
                     pushStatus("正在安装 PS3 系统固件（\(pup.lastPathComponent)）…")
+                    var lastPct = -1
                     try loadedCore.installFirmware(atPath: pup.path, progress: { completed, total, stage in
                         let pct = total > 0 ? min(100, Int((Double(completed) * 100.0 / Double(total)).rounded())) : -1
                         if pct >= 0 {
-                            pushStatus("正在安装 PS3 系统固件（\(pct)%）…")
+                            if pct != lastPct {
+                                lastPct = pct
+                                pushStatus("正在安装 PS3 系统固件（\(pct)%）…")
+                            }
                         } else if !stage.isEmpty {
                             pushStatus(stage)
                         }
@@ -483,6 +509,8 @@ private final class PS3Session: NSObject, ObservableObject {
         onNotice: @escaping @MainActor (String) -> Void
     ) {
         let wasMissingFirmware = missingFirmware
+        let activeCore = core
+        let isLaunched = launched
         error = nil
         missingFirmware = false
         starting = true
@@ -490,32 +518,6 @@ private final class PS3Session: NSObject, ObservableObject {
 
         let biosDir = library.bios.appendingPathComponent("ps3", isDirectory: true)
         let stagedPUP = biosDir.appendingPathComponent("PS3UPDAT.PUP")
-        do {
-            try FileManager.default.createDirectory(at: biosDir, withIntermediateDirectories: true)
-            let data = try Data(contentsOf: sourceURL)
-            try data.write(to: stagedPUP, options: .atomic)
-        } catch {
-            starting = false
-            onNotice("拷贝固件文件失败：" + error.localizedDescription)
-            return
-        }
-
-        if wasMissingFirmware && !launched {
-            start(
-                rom: rom,
-                library: library,
-                performanceMode: performanceMode,
-                resolutionPercent: resolutionPercent,
-                preferJIT: preferJIT
-            )
-            return
-        }
-
-        guard let core else {
-            starting = false
-            return
-        }
-
         let pushFirmwareStatus: @Sendable (String) -> Void = { [weak self] message in
             Task { @MainActor in
                 self?.statusText = message
@@ -529,17 +531,57 @@ private final class PS3Session: NSObject, ObservableObject {
             }
         }
 
-        Self.workerQueue.async {
+        Self.workerQueue.async { [weak self] in
+            let access = sourceURL.startAccessingSecurityScopedResource()
+            defer { if access { sourceURL.stopAccessingSecurityScopedResource() } }
             do {
-                if core.emulationState() != .stopped {
+                let fm = FileManager.default
+                try fm.createDirectory(at: biosDir, withIntermediateDirectories: true)
+                let tempPUP = biosDir.appendingPathComponent(".tmp-\(UUID().uuidString).PUP")
+                defer { try? fm.removeItem(at: tempPUP) }
+                try fm.copyItem(at: sourceURL, to: tempPUP)
+                if fm.fileExists(atPath: stagedPUP.path) {
+                    _ = try fm.replaceItemAt(stagedPUP, withItemAt: tempPUP)
+                } else {
+                    try fm.moveItem(at: tempPUP, to: stagedPUP)
+                }
+            } catch {
+                finishFirmware(nil, "拷贝固件文件失败：" + error.localizedDescription)
+                return
+            }
+
+            if wasMissingFirmware && !isLaunched {
+                Task { @MainActor [weak self] in
+                    self?.start(
+                        rom: rom,
+                        library: library,
+                        performanceMode: performanceMode,
+                        resolutionPercent: resolutionPercent,
+                        preferJIT: preferJIT
+                    )
+                }
+                return
+            }
+
+            guard let activeCore else {
+                Task { @MainActor [weak self] in self?.starting = false }
+                return
+            }
+
+            do {
+                if activeCore.emulationState() != .stopped {
                     finishFirmware(nil, "已保存 PS3UPDAT.PUP 至 BIOS/ps3/，将在下次启动 PS3 游戏时自动应用更新。")
                     return
                 }
-                try core.installFirmware(atPath: stagedPUP.path, progress: { completed, total, _ in
+                var lastPct = -1
+                try activeCore.installFirmware(atPath: stagedPUP.path, progress: { completed, total, _ in
                     let pct = total > 0 ? min(100, Int((Double(completed) * 100.0 / Double(total)).rounded())) : 0
-                    pushFirmwareStatus("正在更新 PS3 系统固件（\(pct)%）…")
+                    if pct != lastPct {
+                        lastPct = pct
+                        pushFirmwareStatus("正在更新 PS3 系统固件（\(pct)%）…")
+                    }
                 })
-                let ver = core.firmwareVersion()
+                let ver = activeCore.firmwareVersion()
                 finishFirmware(ver, "PS3 系统固件 \(ver) 安装完成。")
             } catch {
                 finishFirmware(nil, error.localizedDescription)
@@ -707,7 +749,7 @@ private final class PS3Session: NSObject, ObservableObject {
 
     private func pushInputs() {
         guard let core, !closing else { return }
-        let controllers = GCController.controllers()
+        let controllers = cachedControllers
 
         // Check controller pause shortcut (Menu+Options chord or ~0.6s Menu long-press).
         if let primary = controllers.first?.extendedGamepad {
@@ -1220,8 +1262,6 @@ struct PS3Player: View {
         .fileImporter(isPresented: $importingFirmware, allowedContentTypes: [.data]) { result in
             do {
                 let url = try result.get()
-                let access = url.startAccessingSecurityScopedResource()
-                defer { if access { url.stopAccessingSecurityScopedResource() } }
                 session.installFirmwareAndResume(
                     from: url,
                     rom: rom,
