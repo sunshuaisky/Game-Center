@@ -45,11 +45,12 @@ if [[ -d "$ROOT_DIR/build/emulators/Emulators/S2Arm.app/Contents/Resources" ]]; 
     printf '%s\n' "$s2arm_version" > "$APP_PATH/Contents/Resources/S2ArmEngine/engine-version.txt"
   fi
 fi
+ditto "$ROOT_DIR/build/emulators/NXNativeEngine" "$APP_PATH/Contents/Resources/NXNativeEngine"
 for directory in ThirdPartyLicenses ThirdPartySource; do
   mkdir -p "$APP_PATH/Contents/Resources/$directory"
   for entry in "$ROOT_DIR/build/emulators/$directory/"*; do
     case "$(basename "$entry")" in
-      README.txt|Vita3K*|RPCS3*|Cemu*|S2Arm*)
+      README.txt|Vita3K*|RPCS3*|Cemu*|S2Arm*|NXNative*)
         ditto "$entry" "$APP_PATH/Contents/Resources/$directory/$(basename "$entry")" ;;
     esac
   done

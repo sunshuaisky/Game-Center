@@ -29,8 +29,9 @@ Standalone macOS ARM64/Universal emulators (Contents/Resources/Emulators/):
 - RPCS3 (PlayStation 3): https://github.com/RPCS3/rpcs3
 - Vita3K (PlayStation Vita): https://github.com/Vita3K/Vita3K
 
-Switch Engine (Contents/Resources/S2ArmEngine/):
-- S2Arm: https://github.com/jhaizhou-ops/S2Arm
+Switch engines:
+- S2Arm (Contents/Resources/S2ArmEngine/): https://github.com/jhaizhou-ops/S2Arm
+- NXNative (Contents/Resources/NXNativeEngine/engine.zip): https://github.com/seedds/nxnative
 
 Corresponding upstream source archives for standalone emulators are included in ../ThirdPartySource.
 NOTICE

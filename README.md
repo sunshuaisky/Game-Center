@@ -112,6 +112,8 @@
 ```bash
 ./scripts/build_app.sh
 ```
+Mac 发布包随附 S2Arm 和 NXNative。首次使用 NXNative 时，Game Center 会从应用包解压引擎；构建 Switch 游戏还需准备 Xcode、Metal 工具链和 Python 等构建依赖。
+
 脚本会自动下载并校验各平台原生 `arm64` 核心与独立模拟器，验证无外部 Homebrew 动态库依赖后，在 `build/Game Center.app` 生成完整应用包。
 
 > 新用户安装并打开应用后，可在「设置 → 固件与 BIOS 管理」中导入个人备份的 PS1 / PS2 BIOS、PS3 / PS Vita `.PUP` 固件与 Switch `prod.keys`，应用本身不再预置任何私有 BIOS、固件或密钥。

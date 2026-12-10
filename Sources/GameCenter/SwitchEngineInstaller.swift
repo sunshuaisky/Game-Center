@@ -91,7 +91,6 @@ enum SwitchEngineInstaller {
 
         let version: String
         let archiveURL: URL
-        let archiveName: String
         let expectedDigest: String?
         if method == .s2arm {
             let release = try await latestRelease()
@@ -104,13 +103,16 @@ enum SwitchEngineInstaller {
             }
             version = release.tagName
             archiveURL = asset.browserDownloadURL
-            archiveName = asset.name
             expectedDigest = digest
+        } else if !forceUpdate, let bundled = Bundle.main.url(forResource: "engine", withExtension: "zip", subdirectory: "NXNativeEngine") {
+            let marker = bundled.deletingLastPathComponent().appendingPathComponent("engine-version.txt")
+            version = try String(contentsOf: marker, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+            archiveURL = bundled
+            expectedDigest = nil
         } else {
             let commit = try await latestNXNativeCommit()
             version = String(commit.sha.prefix(12))
             archiveURL = URL(string: "https://api.github.com/repos/seedds/nxnative/zipball/\(commit.sha)")!
-            archiveName = "nxnative-\(version).zip"
             expectedDigest = nil
         }
 
@@ -120,16 +122,22 @@ enum SwitchEngineInstaller {
         try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
         defer { try? fileManager.removeItem(at: staging) }
 
-        progress(method == .s2arm ? "下载 S2Arm \(version)…" : "下载 nxnative 官方源码 \(version)…")
-        var request = URLRequest(url: archiveURL)
-        request.setValue("GameCenter/1.0", forHTTPHeaderField: "User-Agent")
-        let (downloadedURL, response) = try await URLSession.shared.download(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw SwitchBuildError.commandFailed("下载 \(method.title) 引擎失败，请检查网络后重试。")
+        let archive: URL
+        if archiveURL.isFileURL {
+            progress("安装应用包内置的 NXNative \(version)…")
+            archive = archiveURL
+        } else {
+            progress(method == .s2arm ? "下载 S2Arm \(version)…" : "下载 nxnative 官方源码 \(version)…")
+            var request = URLRequest(url: archiveURL)
+            request.setValue("GameCenter/1.0", forHTTPHeaderField: "User-Agent")
+            let (downloadedURL, response) = try await URLSession.shared.download(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                throw SwitchBuildError.commandFailed("下载 \(method.title) 引擎失败，请检查网络后重试。")
+            }
+            archive = staging.appendingPathComponent(method == .s2arm ? "S2Arm.dmg" : "nxnative.zip")
+            try fileManager.moveItem(at: downloadedURL, to: archive)
         }
-        let archive = staging.appendingPathComponent(archiveName)
-        try fileManager.moveItem(at: downloadedURL, to: archive)
-        progress("校验下载文件…")
+        progress("校验引擎文件…")
         let actualDigest = try sha256(of: archive).lowercased()
         if let expectedDigest, actualDigest != expectedDigest.lowercased() {
             throw SwitchBuildError.commandFailed("引擎发布包的 SHA-256 校验失败，未安装文件。")

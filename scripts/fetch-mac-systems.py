@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / "build/mac-platforms"
@@ -100,9 +101,25 @@ def stage(entry):
     stamp.write_text(sha)
     print(f"Prepared {name} {revision}", flush=True)
 
+def stage_nxnative():
+    revision = "67736c9959422f3df80b4ce81319e567687927df"
+    digest = "abc80ad13b8fa01b279338eeeed759be562d42cfb5a38f29d5aadd3f30316e70"
+    folder = STAGE / "NXNativeEngine"
+    folder.mkdir(parents=True, exist_ok=True)
+    archive = folder / "engine.zip"
+    download(f"https://api.github.com/repos/seedds/nxnative/zipball/{revision}", archive, digest)
+    with zipfile.ZipFile(archive) as package:
+        prefix = f"seedds-nxnative-{revision[:7]}/"
+        package.getinfo(prefix + "scripts/build_ipa_from_nsp.py")
+        (STAGE / "ThirdPartyLicenses/NXNative-LICENSE.txt").write_bytes(package.read(prefix + "LICENSE"))
+    (folder / "engine-version.txt").write_text(revision[:12] + "\n")
+    print(f"Prepared NXNative {revision[:12]}", flush=True)
+
+
 if __name__ == "__main__":
     from concurrent.futures import ThreadPoolExecutor
     for folder in (CACHE, STAGE/"Emulators", STAGE/"ThirdPartyLicenses", STAGE/"ThirdPartySource"):
         folder.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(max_workers=3) as pool:
         list(pool.map(stage, systems))
+    stage_nxnative()

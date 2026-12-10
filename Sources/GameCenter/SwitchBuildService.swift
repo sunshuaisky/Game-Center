@@ -344,7 +344,7 @@ enum SwitchBuildService {
             return "当前版本 \(current) · 最新版本 \(latest)（已是最新）"
         }
         progress("当前版本 \(current) · 最新版本 \(latest)，正在自动更新…")
-        _ = try await SwitchEngineInstaller.ensureInstalled(method, forceUpdate: installed != nil) { line in
+        _ = try await SwitchEngineInstaller.ensureInstalled(method, forceUpdate: true) { line in
             progress("当前版本 \(current) · 最新版本 \(latest) · \(line)")
         }
         return "当前版本 \(latest) · 最新版本 \(latest)（已更新）"
