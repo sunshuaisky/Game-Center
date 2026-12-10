@@ -122,6 +122,9 @@ private final class PS3Session: NSObject, ObservableObject {
     private var launched = false
     private var closing = false
     private var userPaused = false
+    private var inBackground = false
+    private var audioInterrupted = false
+    private var audioActive = false
     private var displayLink: CADisplayLink?
     private var metricCounter = 0
     private var menuChordHeld = false
@@ -400,8 +403,6 @@ private final class PS3Session: NSObject, ObservableObject {
             return
         }
 
-        try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
-        try? AVAudioSession.sharedInstance().setActive(true)
         UIApplication.shared.isIdleTimerDisabled = true
         GCController.startWirelessControllerDiscovery {}
 
@@ -471,13 +472,14 @@ private final class PS3Session: NSObject, ObservableObject {
                 )
 
                 try DispatchQueue.main.sync {
-                    guard let self else { return }
+                    guard let self, !self.closing else { throw CancellationError() }
                     let (layer, w, h, hz) = self.surfaceView.prepareInitialSurface()
                     try loadedCore.setDisplaySurface(layer: layer, width: w, height: h, refreshRate: hz)
                     self.core = loadedCore
                     self.usingJIT = loadedCore.usingJIT
                     self.firmwareVersion = fw
                     self.activeTitleID = titleID
+                    try self.activateAudioIfNeeded()
                     self.statusText = "正在启动 \(titleID)…"
                     self.startDisplayLink()
                 }
@@ -487,11 +489,16 @@ private final class PS3Session: NSObject, ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self, !self.closing else { return }
                     self.launched = true
+                    if self.inBackground || self.userPaused {
+                        Self.workerQueue.async { loadedCore.pauseEmulation() }
+                    }
                     self.starting = false
                 }
             } catch {
                 Task { @MainActor [weak self] in
                     guard let self, !self.closing else { return }
+                    self.deactivateAudio()
+                    self.activeTitleID = nil
                     self.starting = false
                     self.error = error.localizedDescription
                 }
@@ -635,9 +642,53 @@ private final class PS3Session: NSObject, ObservableObject {
         pushInputs()
     }
 
+    // RPCS3 v0.12 registers these observers during core initialization. Its
+    // RemoteIO backend waits for DidActivate even when AVAudioSession is active.
+    private func activateAudioIfNeeded() throws {
+        guard activeTitleID != nil, !closing, !audioActive, !audioInterrupted,
+              !inBackground, !userPaused else { return }
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback, options: [.mixWithOthers])
+        try session.setActive(true)
+        NotificationCenter.default.post(name: .init("RPCS3AudioSessionDidActivate"), object: nil)
+        audioActive = true
+    }
+
+    private func deactivateAudio() {
+        guard audioActive else { return }
+        NotificationCenter.default.post(name: .init("RPCS3AudioSessionWillDeactivate"), object: nil)
+        audioActive = false
+        // iOS already deactivated the session when it delivered an interruption.
+        if !audioInterrupted {
+            do {
+                try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            } catch {
+                NSLog("[RPCS3Core] Audio session deactivation failed: %@", error.localizedDescription)
+            }
+        }
+    }
+
+    private func restoreAudio() {
+        do {
+            try activateAudioIfNeeded()
+        } catch {
+            NSLog("[RPCS3Core] Audio session activation failed: %@", error.localizedDescription)
+        }
+    }
+
+    func setAudioInterrupted(_ interrupted: Bool) {
+        audioInterrupted = interrupted
+        if interrupted {
+            deactivateAudio()
+        } else {
+            restoreAudio()
+        }
+    }
+
     func setPaused(_ paused: Bool) {
         userPaused = paused
-        guard let core, launched, !closing else { return }
+        if !paused { restoreAudio() }
+        guard let core, launched, !closing, !inBackground else { return }
         if paused {
             virtualButtons = 0
             virtualLeftStick = (0, 0)
@@ -654,6 +705,12 @@ private final class PS3Session: NSObject, ObservableObject {
     }
 
     func setBackground(_ inBackground: Bool) {
+        self.inBackground = inBackground
+        if inBackground {
+            deactivateAudio()
+        } else {
+            restoreAudio()
+        }
         guard let core, launched, !closing else { return }
         let shouldResume = !inBackground && !userPaused
         Self.workerQueue.async {
@@ -671,6 +728,7 @@ private final class PS3Session: NSObject, ObservableObject {
             return
         }
         closing = true
+        deactivateAudio()
         stopping = true
         displayLink?.invalidate()
         displayLink = nil
@@ -1135,7 +1193,7 @@ struct PS3Player: View {
                 if (session.starting || session.stopping) && session.error == nil {
                     VStack(spacing: 10) {
                         ProgressView().controlSize(.large).tint(.white)
-                        Text(session.stopping ? "正在保存并退出…" : session.statusText)
+                        Text(session.stopping ? "正在退出…" : session.statusText)
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(.white.opacity(0.9))
                             .multilineTextAlignment(.center)
@@ -1256,7 +1314,23 @@ struct PS3Player: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             session.setBackground(false)
-            if !showingPauseMenu { session.setPaused(false) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
+            .receive(on: DispatchQueue.main)) { notification in
+            guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            switch type {
+            case .began:
+                session.setAudioInterrupted(true)
+            case .ended:
+                let options = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                if session.activeTitleID != nil && !AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) {
+                    openPauseMenu()
+                }
+                session.setAudioInterrupted(false)
+            @unknown default:
+                break
+            }
         }
         .onDisappear { session.close {} }
         .fileImporter(isPresented: $importingFirmware, allowedContentTypes: [.data]) { result in

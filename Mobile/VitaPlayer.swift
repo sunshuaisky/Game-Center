@@ -1262,7 +1262,7 @@ struct VitaPlayer: View {
                 if session.starting || session.stopping {
                     VStack(spacing: 10) {
                         ProgressView().controlSize(.large).tint(.white)
-                        Text(session.stopping ? "正在保存并退出…" : session.statusText)
+                        Text(session.stopping ? "正在退出…" : session.statusText)
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(.white.opacity(0.9))
                             .multilineTextAlignment(.center)
