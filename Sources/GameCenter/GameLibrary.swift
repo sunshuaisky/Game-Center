@@ -788,7 +788,8 @@ enum GameDirectoryScanner {
                     if isSwitchParent && (lowerName == "build" || lowerName == "runtime" || lowerName == "ios") {
                         continue
                     }
-                    if isRootDirectory && lowerName == "save" { continue }
+                    // BIOS dumps share the .bin extension with PlayStation disc images.
+                    if lowerName == "bios" || (isRootDirectory && lowerName == "save") { continue }
                     if let platform = GamePlatform.detect(for: url, under: root, rootComponents: rootComponents) {
                         if GamePlatform.macSystems[platform] != nil || platform == .switchConsole {
                             results.append(url)
