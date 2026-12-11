@@ -123,7 +123,7 @@ GB/GBC、GBA、NDS、3DS、PSP、PS1 使用现有 libretro 宿主，Switch 保�
 | Wii U | MuffinEMU v11.8 的 Cemu 原生框架，Metal 渲染 | 加密内容需要自己的密钥，放在 `BIOS/wiiu/keys.txt` |
 | PS2 | PCEE2 的 PCSX2 核心，Metal 渲染与解释执行 | 在 Mac 端「设置 → 固件与 BIOS 管理」导入 BIOS 后构建 IPA 时自动写入 `BIOS/ps2/pcsx2/bios`，也可自行放入 |
 | PS3 | RPCS3 iOS v0.12（ARMv8.4-A）原生框架，Vulkan / MoltenVK | 首次启动需安装官方固件 `PS3UPDAT.PUP`（可在游戏页直接导入，或放入 `BIOS/ps3/PS3UPDAT.PUP`）；连接兼容 JIT 调试器时自动启用 LLVM/SPU JIT，未连接时自动回退解释器 |
-| PS Vita | Vita3K / Veeb 原生框架，Vulkan / MoltenVK | 支持 JIT 与无 JIT Unicorn 解释器自动回退，支持导入固件与 VPK/ZIP/PKG/目录 |
+| PS Vita | Vita3K / Veeb 原生框架，Vulkan / MoltenVK | 直接使用 Unicorn 解释器启动，支持导入固件与 VPK/ZIP/PKG/目录 |
 
 在 Mac 端「设置 → 固件与 BIOS 管理」中导入（或本机模拟器已安装）的 PS1 / PS2 BIOS、PS3 固件与 PS Vita 固件，会在生成 IPA 时自动打包在 `CoreAssets/` 下；手机端启动时自动写入并安装，无需在手机各模拟器中重复导入。已有文件不会被覆盖，后续也可在手机应用内随时手动更新 `.PUP` 固件。
 

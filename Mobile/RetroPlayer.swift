@@ -48,7 +48,7 @@ struct RetroPlayer: View {
             let engine = session.isHardwareRendered ? "Vulkan 硬件加速 · IR 解释器" : "IR 解释器"
             return "PSP · \(engine)\(jitTag)"
         case "ps2":
-            return "PS2 · Metal 硬件加速\(session.jitAvailable ? jitTag : " · 无 JIT 加速")"
+            return "PS2 · Metal 硬件加速 · MTVU 多核加速"
         case "threeDS":
             let gpu = session.isHardwareRendered ? "Vulkan" : "软件"
             let cpu = session.jitAvailable ? "JIT" : "FastInterp"
@@ -930,9 +930,9 @@ private final class RetroSession: NSObject, ObservableObject {
                 if output.presentedFrame && !self.hasFrame {
                     self.hasFrame = true
                 }
-                // A slow 3DS step may finish just after vsync. Start the next due
-                // step immediately, preserving the same emulation deadline.
-                if self.platformID == "threeDS", CACurrentMediaTime() >= self.nextFrame {
+                // A heavy 3D step (3DS / PS2 / Wii) may finish slightly after vsync. Start the
+                // next due step immediately rather than idling ~16ms until the next display tick.
+                if ["threeDS", "ps2", "wii"].contains(self.platformID), CACurrentMediaTime() >= self.nextFrame {
                     self.runFrame(at: CACurrentMediaTime())
                 }
             }

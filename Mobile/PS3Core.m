@@ -376,6 +376,11 @@ static float gc_clampf(float v, float lo, float hi) {
     _usingJIT = jitReady;
     _csDebugged = debugged;
 
+    /* RPCS3Core configures its embedded MoltenVK directly via VK_EXT_layer_settings;
+     * avoid process-wide MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS / PREFILL overrides. */
+    setenv("MVK_CONFIG_FAST_MATH_ENABLED", "1", 0);
+    setenv("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1", 0);
+
     _handle = dlopen(binaryPath.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
     if (!_handle) {
         const char *dlErr = dlerror();
@@ -434,6 +439,8 @@ static float gc_clampf(float v, float lo, float hi) {
         return nil;
     }
 
+    /* Keep the standard 256 MiB JIT arena (expanded_jit_arena = 0, matching RPCS3.app default)
+     * so RPCS3's 4 GiB guest VM + RSX textures stay safely under iOS Jetsam limits. */
     gc_rpcs3_config cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.abi_version = abi;

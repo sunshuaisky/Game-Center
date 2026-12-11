@@ -15,6 +15,13 @@ final class PS3MetalSurfaceView: UIView {
     var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
 
     var onSurfaceResize: ((CAMetalLayer, UInt32, UInt32, Float) -> Void)?
+    var resolutionPercent: Int = 75 {
+        didSet {
+            if resolutionPercent != oldValue {
+                applyDrawableSize()
+            }
+        }
+    }
 
     private var drawableWidth: UInt32 = 0
     private var drawableHeight: UInt32 = 0
@@ -24,6 +31,7 @@ final class PS3MetalSurfaceView: UIView {
         backgroundColor = .black
         isOpaque = true
         isMultipleTouchEnabled = false
+        // MoltenVK swapchains require framebufferOnly = false for Vulkan transfer/blit/clear operations.
         metalLayer.isOpaque = true
         metalLayer.framebufferOnly = false
         metalLayer.maximumDrawableCount = 3
@@ -45,7 +53,13 @@ final class PS3MetalSurfaceView: UIView {
     }
 
     private var currentScale: CGFloat {
-        max(1.0, window?.screen.nativeScale ?? traitCollection.displayScale)
+        let nativeScale = max(1.0, window?.screen.nativeScale ?? traitCollection.displayScale)
+        guard bounds.width > 1, bounds.height > 1 else { return min(nativeScale, 2.0) }
+        // Cap swapchain density to match PS3 720p (<=100% scale) or 1080p (>100% scale) output
+        // rather than forcing a 2796x1290 3x Retina Vulkan swapchain every frame.
+        let targetShortEdge: CGFloat = resolutionPercent > 100 ? 1080.0 : 720.0
+        let shortEdgePoints = max(1.0, min(bounds.width, bounds.height))
+        return min(nativeScale, max(1.0, targetShortEdge / shortEdgePoints))
     }
 
     private var currentRefreshRate: Float {
@@ -58,8 +72,8 @@ final class PS3MetalSurfaceView: UIView {
         if contentScaleFactor != scale { contentScaleFactor = scale }
         if metalLayer.contentsScale != scale { metalLayer.contentsScale = scale }
         guard bounds.width > 1, bounds.height > 1 else { return }
-        let w = UInt32(max(1, (bounds.width * scale).rounded()))
-        let h = UInt32(max(1, (bounds.height * scale).rounded()))
+        let w = UInt32(max(2, Int((bounds.width * scale).rounded()) & ~1))
+        let h = UInt32(max(2, Int((bounds.height * scale).rounded()) & ~1))
         if w != drawableWidth || h != drawableHeight {
             drawableWidth = w
             drawableHeight = h
@@ -112,7 +126,7 @@ private final class PS3Session: NSObject, ObservableObject {
     @Published var stopping = false
     @Published var usingJIT = false
     @Published var firmwareVersion = ""
-    @Published var currentFPS = 0
+    @Published var pausedFPS = 0
     @Published var activeTitleID: String?
 
     var onControllerPauseToggle: (() -> Void)?
@@ -125,10 +139,23 @@ private final class PS3Session: NSObject, ObservableObject {
     private var inBackground = false
     private var audioInterrupted = false
     private var audioActive = false
+    private var latestFPS = 0
     private var displayLink: CADisplayLink?
     private var metricCounter = 0
+    private var metricsPending = false
     private var menuChordHeld = false
     private var menuHoldFrames = 0
+
+    private struct SentPadSnapshot: Equatable {
+        var buttons: UInt64
+        var lx: Float
+        var ly: Float
+        var rx: Float
+        var ry: Float
+        var lt: Float
+        var rt: Float
+    }
+    private var lastSentPad0: SentPadSnapshot?
 
     private var virtualButtons: UInt64 = 0
     private var virtualLeftStick: (Float, Float) = (0, 0)
@@ -350,28 +377,81 @@ private final class PS3Session: NSObject, ObservableObject {
         core: GCPS3Core,
         titleID: String,
         performanceMode: Int,
-        resolutionPercent: Int
+        resolutionPercent: Int,
+        frameSkipEnabled: Bool
     ) {
-        let clampedRes = [50, 75, 100, 150].contains(resolutionPercent) ? resolutionPercent : 100
-        core.setGlobalSetting("emulator.prevent_display_sleep", value: "true")
-        core.setGlobalSetting("gpu.stretch_to_display", value: "false")
-        core.setGlobalSetting("audio.enable_buffering", value: "true")
-        core.setGlobalSetting("audio.time_stretching", value: "true")
+        let clampedRes = [50, 75, 100, 150].contains(resolutionPercent) ? resolutionPercent : 75
+        let shaderMode = performanceMode == 2
+            ? "Async Recompiler (multi-threaded)"
+            : "Async Recompiler with Shader Interpreter"
+        let shaderPrecision = performanceMode == 0 ? "Low" : (performanceMode == 1 ? "High" : "Auto")
+        let msaa = performanceMode == 2 ? "Auto" : "Disabled"
+        let outputScaling = performanceMode == 0 ? "Nearest" : "Bilinear"
+        let zcull = performanceMode == 2 ? "Precise" : (performanceMode == 1 ? "Approximate" : "Relaxed")
+        let aniso = performanceMode == 0 ? "0" : (performanceMode == 1 ? "2" : "4")
+        let spuXFloat = performanceMode == 2 ? "Accurate" : (performanceMode == 1 ? "Approximate" : "Relaxed")
+        let preferredSPUThreads = performanceMode == 0 ? "2" : "0"
+        let vsync = performanceMode == 0 ? "Disabled" : "Adaptive"
+        // Always write explicit PPU/SPU decoder modes matching current JIT state so a prior
+        // JIT-enabled config_<TITLE_ID>.yml never crashes a subsequent JIT-less launch.
+        let ppuDecoder = core.usingJIT ? "Recompiler (LLVM)" : "Interpreter (static)"
+        let spuDecoder = core.usingJIT ? "Recompiler (LLVM)" : "Interpreter (static)"
+
+        let globalSettings: [(String, String)] = [
+            ("emulator.prevent_display_sleep", "true"),
+            ("gpu.stretch_to_display", "false"),
+            ("cpu.ppu_decoder", ppuDecoder),
+            ("cpu.spu_decoder", spuDecoder),
+            ("cpu.spu_block_size", "Safe"),
+            ("audio.enable_buffering", "true"),
+            ("audio.time_stretching", "true"),
+            ("audio.convert_to_16_bit", "true"),
+            ("advanced.silence_logs", "true"),
+            ("advanced.disable_msl_fast_math", "false"),
+            ("advanced.sleep_timers", "Usleep Only"),
+            ("advanced.fifo_accuracy", "Atomic")
+        ]
+        for (key, value) in globalSettings {
+            core.setGlobalSetting(key, value: value)
+        }
 
         let perGame: [(String, String)] = [
             ("gpu.stretch_to_display", "false"),
             ("gpu.aspect_ratio", "16:9"),
             ("gpu.resolution_scale", "\(clampedRes)"),
+            ("gpu.shader_mode", shaderMode),
+            ("gpu.shader_precision", shaderPrecision),
+            ("gpu.msaa", msaa),
+            ("gpu.output_scaling", outputScaling),
+            ("gpu.vsync", vsync),
+            ("gpu.write_color_buffers", "false"),
+            ("gpu.strict_rendering", "false"),
             ("gpu.async_texture_uploads", "true"),
             ("gpu.multithreaded_rsx", "true"),
-            ("cpu.spu_loop_detection", "true"),
-            ("gpu.anisotropic_filter", performanceMode == 0 ? "0" : (performanceMode == 1 ? "2" : "4")),
-            ("gpu.frame_skip_enabled", performanceMode == 0 ? "true" : "false"),
+            ("gpu.anisotropic_filter", aniso),
+            ("gpu.frame_skip_enabled", frameSkipEnabled ? "true" : "false"),
             ("gpu.consecutive_frames_to_draw", "2"),
             ("gpu.consecutive_frames_to_skip", "1"),
-            ("gpu.zcull_accuracy", performanceMode == 2 ? "Precise" : (performanceMode == 1 ? "Approximate" : "Relaxed"))
+            ("gpu.zcull_accuracy", zcull),
+            ("cpu.ppu_decoder", ppuDecoder),
+            ("cpu.spu_decoder", spuDecoder),
+            ("cpu.spu_loop_detection", "true"),
+            ("cpu.spu_block_size", "Safe"),
+            ("cpu.spu_xfloat_accuracy", spuXFloat),
+            ("cpu.preferred_spu_threads", preferredSPUThreads),
+            ("audio.enable_buffering", "true"),
+            ("audio.time_stretching", "true"),
+            ("audio.convert_to_16_bit", "true"),
+            ("advanced.read_color_buffers", "false"),
+            ("advanced.read_depth_buffer", "false"),
+            ("advanced.write_depth_buffer", "false"),
+            ("advanced.silence_logs", "true"),
+            ("advanced.disable_msl_fast_math", "false"),
+            ("advanced.sleep_timers", "Usleep Only"),
+            ("advanced.fifo_accuracy", "Atomic")
         ]
         for (key, value) in perGame {
+            core.setGlobalSetting(key, value: value)
             core.setGameSettingForTitleID(titleID, key: key, value: value)
         }
     }
@@ -381,6 +461,7 @@ private final class PS3Session: NSObject, ObservableObject {
         library: PhoneLibrary,
         performanceMode: Int,
         resolutionPercent: Int,
+        frameSkipEnabled: Bool,
         preferJIT: Bool
     ) {
         guard !launched, !closing else { return }
@@ -388,7 +469,9 @@ private final class PS3Session: NSObject, ObservableObject {
         missingFirmware = false
         starting = true
         userPaused = false
+        lastSentPad0 = nil
         statusText = "正在准备 PS3 运行环境…"
+        surfaceView.resolutionPercent = resolutionPercent
 
         // Release S2Arm's 4 GiB reservation if unused so RPCS3's guest VM & JIT arena map cleanly.
         if gc_s2arm_release_va_window() != 0 {
@@ -408,7 +491,8 @@ private final class PS3Session: NSObject, ObservableObject {
 
         _ = surfaceView.prepareInitialSurface()
         surfaceView.onSurfaceResize = { [weak self] layer, w, h, hz in
-            guard let self, let core = self.core, !self.closing else { return }
+            // Do not call setDisplaySurface concurrently while workerQueue is inside bootGame.
+            guard let self, self.launched, !self.closing, let core = self.core else { return }
             try? core.setDisplaySurface(layer: layer, width: w, height: h, refreshRate: hz)
         }
 
@@ -468,12 +552,17 @@ private final class PS3Session: NSObject, ObservableObject {
                     core: loadedCore,
                     titleID: titleID,
                     performanceMode: performanceMode,
-                    resolutionPercent: resolutionPercent
+                    resolutionPercent: resolutionPercent,
+                    frameSkipEnabled: frameSkipEnabled
                 )
 
+                var bootW: UInt32 = 0
+                var bootH: UInt32 = 0
                 try DispatchQueue.main.sync {
                     guard let self, !self.closing else { throw CancellationError() }
                     let (layer, w, h, hz) = self.surfaceView.prepareInitialSurface()
+                    bootW = w
+                    bootH = h
                     try loadedCore.setDisplaySurface(layer: layer, width: w, height: h, refreshRate: hz)
                     self.core = loadedCore
                     self.usingJIT = loadedCore.usingJIT
@@ -481,18 +570,22 @@ private final class PS3Session: NSObject, ObservableObject {
                     self.activeTitleID = titleID
                     try self.activateAudioIfNeeded()
                     self.statusText = "正在启动 \(titleID)…"
-                    self.startDisplayLink()
                 }
 
                 try loadedCore.bootGame(withTitleID: titleID)
 
-                Task { @MainActor [weak self] in
+                DispatchQueue.main.async { [weak self] in
                     guard let self, !self.closing else { return }
+                    let (layer, w, h, hz) = self.surfaceView.prepareInitialSurface()
+                    if w != bootW || h != bootH {
+                        try? loadedCore.setDisplaySurface(layer: layer, width: w, height: h, refreshRate: hz)
+                    }
                     self.launched = true
                     if self.inBackground || self.userPaused {
                         Self.workerQueue.async { loadedCore.pauseEmulation() }
                     }
                     self.starting = false
+                    self.startDisplayLink()
                 }
             } catch {
                 Task { @MainActor [weak self] in
@@ -512,6 +605,7 @@ private final class PS3Session: NSObject, ObservableObject {
         library: PhoneLibrary,
         performanceMode: Int,
         resolutionPercent: Int,
+        frameSkipEnabled: Bool,
         preferJIT: Bool,
         onNotice: @escaping @MainActor (String) -> Void
     ) {
@@ -564,6 +658,7 @@ private final class PS3Session: NSObject, ObservableObject {
                         library: library,
                         performanceMode: performanceMode,
                         resolutionPercent: resolutionPercent,
+                        frameSkipEnabled: frameSkipEnabled,
                         preferJIT: preferJIT
                     )
                 }
@@ -596,7 +691,8 @@ private final class PS3Session: NSObject, ObservableObject {
         }
     }
 
-    func updateLivePreset(performanceMode: Int, resolutionPercent: Int) {
+    func updateLivePreset(performanceMode: Int, resolutionPercent: Int, frameSkipEnabled: Bool) {
+        surfaceView.resolutionPercent = resolutionPercent
         guard let core, let titleID = activeTitleID, !titleID.isEmpty else { return }
         Self.workerQueue.async {
             if core.emulationState() == .stopped {
@@ -604,7 +700,8 @@ private final class PS3Session: NSObject, ObservableObject {
                     core: core,
                     titleID: titleID,
                     performanceMode: performanceMode,
-                    resolutionPercent: resolutionPercent
+                    resolutionPercent: resolutionPercent,
+                    frameSkipEnabled: frameSkipEnabled
                 )
             }
         }
@@ -687,13 +784,22 @@ private final class PS3Session: NSObject, ObservableObject {
 
     func setPaused(_ paused: Bool) {
         userPaused = paused
-        if !paused { restoreAudio() }
+        if paused {
+            pausedFPS = latestFPS
+        } else {
+            restoreAudio()
+        }
         guard let core, launched, !closing, !inBackground else { return }
         if paused {
             virtualButtons = 0
             virtualLeftStick = (0, 0)
             virtualRightStick = (0, 0)
-            pushInputs()
+            lastSentPad0 = nil
+            core.setPadStateForPlayer(
+                0, connected: true, buttons: 0,
+                leftStickX: 0, leftStickY: 0, rightStickX: 0, rightStickY: 0,
+                leftTrigger: 0, rightTrigger: 0
+            )
         }
         Self.workerQueue.async {
             if paused {
@@ -788,25 +894,33 @@ private final class PS3Session: NSObject, ObservableObject {
         pushInputs()
 
         metricCounter &+= 1
-        if metricCounter % 20 == 0 {
+        guard metricCounter % 30 == 0, !metricsPending else { return }
+        metricsPending = true
+        Self.workerQueue.async { [weak self] in
             let state = core.emulationState()
-            if starting && (state == .loading || state == .starting || state == .ready) {
-                var pct = -1.0
-                let stage = core.bootProgressStage(withPercent: &pct)
-                if !stage.isEmpty {
-                    statusText = pct >= 0 ? "\(stage)（\(Int(pct.rounded()))%）" : stage
+            var percent = -1.0
+            let loading = state == .loading || state == .starting || state == .ready
+            let stage = loading ? core.bootProgressStage(withPercent: &percent) : ""
+            let progress = percent >= 0 && percent <= 100 ? "\(stage)（\(Int(percent.rounded()))%）" : stage
+            let fps = state == .running ? Int(exactly: core.currentFPS().rounded()) : nil
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.metricsPending = false
+                guard !self.closing, self.core === core else { return }
+                if self.starting && !stage.isEmpty { self.statusText = progress }
+                if state == .running {
+                    self.starting = false
+                    if let fps {
+                        self.latestFPS = fps
+                        if self.userPaused { self.pausedFPS = fps }
+                    }
                 }
-            }
-            if state == .running {
-                if starting { starting = false }
-                let fps = Int(core.currentFPS().rounded())
-                if fps != currentFPS { currentFPS = fps }
             }
         }
     }
 
     private func pushInputs() {
-        guard let core, !closing else { return }
+        guard let core, launched, !closing else { return }
         let controllers = cachedControllers
 
         // Check controller pause shortcut (Menu+Options chord or ~0.6s Menu long-press).
@@ -852,12 +966,21 @@ private final class PS3Session: NSObject, ObservableObject {
             p0RT = max(p0RT, mapped.rt)
         }
 
-        core.setPadStateForPlayer(
-            0, connected: true, buttons: p0Buttons,
-            leftStickX: p0LX, leftStickY: p0LY,
-            rightStickX: p0RX, rightStickY: p0RY,
-            leftTrigger: p0LT, rightTrigger: p0RT
+        let nextPad0 = SentPadSnapshot(
+            buttons: p0Buttons,
+            lx: p0LX, ly: p0LY,
+            rx: p0RX, ry: p0RY,
+            lt: p0LT, rt: p0RT
         )
+        if nextPad0 != lastSentPad0 {
+            lastSentPad0 = nextPad0
+            core.setPadStateForPlayer(
+                0, connected: true, buttons: p0Buttons,
+                leftStickX: p0LX, leftStickY: p0LY,
+                rightStickX: p0RX, rightStickY: p0RY,
+                leftTrigger: p0LT, rightTrigger: p0RT
+            )
+        }
 
         let extraCount = min(7, controllers.count)
         if extraCount > 1 {
@@ -948,17 +1071,18 @@ struct PS3Player: View {
     @State private var showVirtualPad = GCController.controllers().isEmpty
     @AppStorage("phone.player.padOpacity") private var padOpacity = 0.86
     @AppStorage(TouchPadHaptics.defaultsKey) private var hapticsEnabled = true
-    @AppStorage("phone.player.ps3.performanceMode") private var performanceMode = 1
-    @AppStorage("phone.player.ps3.resolutionPercent") private var resolutionPercent = 100
+    @AppStorage("phone.player.ps3.performanceMode") private var performanceMode = 0
+    @AppStorage("phone.player.ps3.resolutionPercent") private var resolutionPercent = 75
+    @AppStorage("phone.player.ps3.frameSkip") private var frameSkipEnabled = false
     @AppStorage("phone.player.ps3.preferJIT") private var preferJIT = true
 
     let rom: PhoneLibrary.ROM
     let library: PhoneLibrary
 
     private var pauseSubtitle: String {
-        let mode = session.usingJIT ? "JIT 加速" : "解释器"
+        let mode = session.usingJIT ? "JIT 加速" : "解释器（无 JIT · 性能严重受限）"
         let fw = session.firmwareVersion.isEmpty ? "" : " · FW \(session.firmwareVersion)"
-        let fps = session.currentFPS > 0 ? " · \(session.currentFPS) FPS" : ""
+        let fps = session.pausedFPS > 0 ? " · \(session.pausedFPS) FPS" : ""
         return "PS3 · RPCS3 v0.12 (Vulkan · \(mode)\(fw)\(fps))"
     }
 
@@ -991,6 +1115,7 @@ struct PS3Player: View {
                                             library: library,
                                             performanceMode: performanceMode,
                                             resolutionPercent: resolutionPercent,
+                                            frameSkipEnabled: frameSkipEnabled,
                                             preferJIT: preferJIT
                                         )
                                     }
@@ -1224,6 +1349,10 @@ struct PS3Player: View {
                             .font(.system(size: 13, weight: .medium))
                             .tint(.white)
 
+                        Toggle("启用跳帧（仅在重度掉帧时开启，下次启动生效）", isOn: $frameSkipEnabled)
+                            .font(.system(size: 13, weight: .medium))
+                            .tint(.white)
+
                         VStack(alignment: .leading, spacing: 6) {
                             Text("性能预设（下次启动游戏生效）")
                                 .font(.system(size: 12))
@@ -1298,14 +1427,18 @@ struct PS3Player: View {
                 library: library,
                 performanceMode: performanceMode,
                 resolutionPercent: resolutionPercent,
+                frameSkipEnabled: frameSkipEnabled,
                 preferJIT: preferJIT
             )
         }
         .onChange(of: performanceMode) { _, mode in
-            session.updateLivePreset(performanceMode: mode, resolutionPercent: resolutionPercent)
+            session.updateLivePreset(performanceMode: mode, resolutionPercent: resolutionPercent, frameSkipEnabled: frameSkipEnabled)
         }
         .onChange(of: resolutionPercent) { _, res in
-            session.updateLivePreset(performanceMode: performanceMode, resolutionPercent: res)
+            session.updateLivePreset(performanceMode: performanceMode, resolutionPercent: res, frameSkipEnabled: frameSkipEnabled)
+        }
+        .onChange(of: frameSkipEnabled) { _, skip in
+            session.updateLivePreset(performanceMode: performanceMode, resolutionPercent: resolutionPercent, frameSkipEnabled: skip)
         }
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { _ in syncControllerState() }
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidDisconnect)) { _ in syncControllerState() }
@@ -1342,6 +1475,7 @@ struct PS3Player: View {
                     library: library,
                     performanceMode: performanceMode,
                     resolutionPercent: resolutionPercent,
+                    frameSkipEnabled: frameSkipEnabled,
                     preferJIT: preferJIT
                 ) { message in
                     noticeText = message

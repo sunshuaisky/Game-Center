@@ -35,6 +35,8 @@ void gc_retro_set_moltenvk_path(const char *path) {
         g_moltenvk_path[0] = '\0';
         return;
     }
+    setenv("MVK_CONFIG_FAST_MATH_ENABLED", "1", 0);
+    setenv("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1", 0);
     snprintf(g_moltenvk_path, sizeof(g_moltenvk_path), "%s", path);
 }
 
@@ -213,38 +215,39 @@ static const char *resolve_tuned_option(const GCRetro *s, const char *key) {
     if (!strcmp(key, "dolphin_efb_scale")) return "x1 (640 x 528)";
     if (!strcmp(key, "dolphin_shader_compilation_mode")) return "a-sync Skip Rendering";
 
-    /* ---- PS2 (PCEE2 / PCSX2 — Zeta-inspired JIT-less speed tuning + auto-JIT) ---- */
+    /* ---- PS2 (PCEE2 / PCSX2 — Metal GS + MTVU ARM64 interpreter speed tuning) ----
+     * Note: iOS pcee2 maps s_code_memory RW without dual-mapped TXM JIT, so it always
+     * runs on the CPU interpreters even when CS_DEBUGGED is set (e.g. StikDebug attached).
+     * Never enable pcsx2_rec_* or disable EE underclocking when CS_DEBUGGED=1, and use
+     * pcsx2_frame_limiter="frontend" to avoid fighting CADisplayLink (double-limiter 30 FPS judder).
+     */
     if (!strcmp(key, "pcsx2_renderer")) return "metal";
     if (!strcmp(key, "pcsx2_bios")) return "auto";
     if (!strcmp(key, "pcsx2_fast_boot")) return "enabled";
     if (!strcmp(key, "pcsx2_osd_messages")) return "disabled";
-    if (!strcmp(key, "pcsx2_cpu_recompiler")) return jit ? "enabled" : "disabled";
-    if (!strcmp(key, "pcsx2_rec_ee")) return jit ? "enabled" : "disabled";
-    if (!strcmp(key, "pcsx2_rec_iop")) return jit ? "enabled" : "disabled";
-    if (!strcmp(key, "pcsx2_rec_vu0")) return jit ? "enabled" : "disabled";
-    if (!strcmp(key, "pcsx2_rec_vu1")) return jit ? "enabled" : "disabled";
+    if (!strcmp(key, "pcsx2_cpu_recompiler")) return "disabled";
+    if (!strcmp(key, "pcsx2_rec_ee")) return "disabled";
+    if (!strcmp(key, "pcsx2_rec_iop")) return "disabled";
+    if (!strcmp(key, "pcsx2_rec_vu0")) return "disabled";
+    if (!strcmp(key, "pcsx2_rec_vu1")) return "disabled";
     if (!strcmp(key, "pcsx2_mtvu")) return "enabled";
     if (!strcmp(key, "pcsx2_instant_vu1")) return "enabled";
-    if (!strcmp(key, "pcsx2_ee_cycle_rate")) {
-        if (jit) return "0";
-        return p == 0 ? "-3" : (p == 1 ? "-2" : "-1");
-    }
-    if (!strcmp(key, "pcsx2_ee_cycle_skip")) {
-        if (jit) return "0";
-        return p == 0 ? "2" : (p == 1 ? "1" : "0");
-    }
+    if (!strcmp(key, "pcsx2_ee_cycle_rate")) return p == 0 ? "-3" : (p == 1 ? "-2" : "-1");
+    if (!strcmp(key, "pcsx2_ee_cycle_skip")) return p == 0 ? "2" : (p == 1 ? "1" : "0");
+    if (!strcmp(key, "pcsx2_no_interlacing_patches")) return "enabled";
     if (!strcmp(key, "pcsx2_hw_download_mode")) return p == 0 ? "disabled" : "unsynchronized";
     if (!strcmp(key, "pcsx2_blending_accuracy")) return p == 2 ? "basic" : "minimum";
+    if (!strcmp(key, "pcsx2_texture_filtering")) return p == 0 ? "nearest" : "bilinear_ps2";
     if (!strcmp(key, "pcsx2_rov")) return "enabled";
     if (!strcmp(key, "pcsx2_mipmapping")) return p == 2 ? "enabled" : "disabled";
     if (!strcmp(key, "pcsx2_dithering")) return "0";
     if (!strcmp(key, "pcsx2_fxaa")) return "disabled";
     if (!strcmp(key, "pcsx2_anisotropic_filtering")) return "0";
-    if (!strcmp(key, "pcsx2_upscale_multiplier")) return (jit && p == 2) ? "2" : "1";
+    if (!strcmp(key, "pcsx2_upscale_multiplier")) return "1";
     if (!strcmp(key, "pcsx2_frame_handover")) return "previous";
-    if (!strcmp(key, "pcsx2_frame_limiter")) return "internal";
+    if (!strcmp(key, "pcsx2_frame_limiter")) return "frontend";
     if (!strcmp(key, "pcsx2_skip_duplicate_frames")) return "enabled";
-    if (!strcmp(key, "pcsx2_audio_buffer_ms")) return "150";
+    if (!strcmp(key, "pcsx2_audio_buffer_ms")) return "75";
 
     /* ---- 3DS (Azahar libretro — Vulkan/MoltenVK + ARM FastInterp JIT-less tuning) ---- */
     if (!strcmp(key, "citra_use_cpu_jit")) return jit ? "enabled" : "disabled";

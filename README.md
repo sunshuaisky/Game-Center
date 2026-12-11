@@ -6,7 +6,7 @@
 
 ## 核心特性
 
-- **双端统一游戏库**：macOS 端支持 **14 个平台**；iOS 伴侣端支持 **13 个平台**（含全免 JIT 掌机/主机以及支持 JIT 加速与无 JIT 解释器自动回退的 PS3 / PS Vita）。
+- **双端统一游戏库**：macOS 端支持 **14 个平台**；iOS 伴侣端支持 **13 个平台**（含全免 JIT 掌机/主机以及支持 JIT 加速与解释器的 PS3，以及直接使用解释器的 PS Vita）。
 - **Mac & iOS 目录结构 1:1 一致**：两端采用完全一致的小写平台目录名与 `save/` 存档树，直接拷贝平台文件夹即可互通。
 - **全平台原生 Apple Silicon (`arm64`) 运行**：
   - macOS 端通过独立进程 `GameCenterCoreHelper` 内嵌运行 9 个 Libretro `arm64` 核心（GB / GBC / GBA / NDS / 3DS / PSP / PS1 / PS2 / Wii），零 Rosetta 依赖；Wii U / PS3 / PS Vita 集成上游原生 `arm64` 独立模拟器。
@@ -51,7 +51,7 @@
 | `nds` | Nintendo DS | DeSmuME (Libretro) | 免 JIT，双屏触控 + 外接手柄 |
 | `3ds` | Nintendo 3DS | Azahar (Libretro) | 免 JIT，Vulkan 硬件渲染 + ARM 快速解释器 |
 | `psp` | PlayStation Portable | PPSSPP (Libretro) | 免 JIT，Vulkan 硬件渲染 + 内置 `flash0` 字体资源 |
-| `psv` | PlayStation Vita | Vita3K / Veeb (原生) | 支持 JIT 与无 JIT 解释器自动回退，支持 VPK/ZIP/PKG/目录 |
+| `psv` | PlayStation Vita | Vita3K / Veeb (原生) | 直接使用 Unicorn 解释器启动，支持 VPK/ZIP/PKG/目录 |
 | `ps1` | PlayStation | PCSX-ReARMed (Libretro) | 免 JIT，支持从 Game Center 导入的 BIOS（构建 IPA 时自动随包置入） |
 | `ps2` | PlayStation 2 | PCEE2 (PCSX2 Libretro) | 免 JIT，Metal 渲染 + 解释执行，支持从 Game Center 导入的 BIOS |
 | `ps3` | PlayStation 3 | RPCS3 iOS v0.12 (原生) | 支持 JIT 加速与无 JIT 解释器自动回退，支持 ISO/PKG/ZIP/游戏目录 |

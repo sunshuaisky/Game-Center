@@ -26,7 +26,7 @@ enum IOSCoreCatalog {
         .init(platform: .nds, displayName: "DeSmuME", moduleName: "desmume_libretro_ios.dylib", requiresJIT: false, sourceURL: URL(string: "https://github.com/libretro/desmume")!),
         .init(platform: .threeDS, displayName: "Azahar (Manic EMU)", moduleName: "azahar_libretro.dylib", requiresJIT: false, sourceURL: URL(string: "https://github.com/Manic-EMU/ManicEMU")!),
         .init(platform: .psp, displayName: "PPSSPP (Manic EMU)", moduleName: "ppsspp_libretro.dylib", requiresJIT: false, sourceURL: URL(string: "https://github.com/Manic-EMU/ManicEMU")!),
-        .init(platform: .psv, displayName: "Vita3K / Veeb", moduleName: "Vita3KCore", requiresJIT: true, sourceURL: URL(string: "https://github.com/veebteam/Veeb")!),
+        .init(platform: .psv, displayName: "Vita3K / Veeb", moduleName: "Vita3KCore", requiresJIT: false, sourceURL: URL(string: "https://github.com/veebteam/Veeb")!),
         .init(platform: .wiiu, displayName: "Cemu / MuffinEMU", moduleName: "Cemu", requiresJIT: false, sourceURL: URL(string: "https://github.com/MuffinEMU/Muffin-EMU/tree/v11.8")!),
         .init(platform: .wii, displayName: "Dolphin", moduleName: "dolphin_libretro.dylib", requiresJIT: false, sourceURL: URL(string: "https://github.com/libretro/dolphin")!),
         .init(platform: .ps3, displayName: "RPCS3", moduleName: "RPCS3Core", requiresJIT: false, sourceURL: URL(string: "https://github.com/XITRIX/RPCS3-iOS-Releases")!),
@@ -65,7 +65,7 @@ enum IOSCoreCatalog {
                      runtimeNote: [
                         .threeDS: "Azahar（Manic EMU Libretro Vulkan 硬件渲染 + ARM 快速解释器 FastInterp 无 JIT 加速），支持暂停菜单切换流畅/均衡/画质与双屏布局。",
                         .psp: "PPSSPP（Vulkan/MoltenVK 硬件渲染 + IR 解释器/自动 JIT），支持暂停菜单切换流畅/均衡/高画质。",
-                        .psv: "Vita3K / Veeb 原生 Vulkan(MoltenVK) 核心，支持 JIT 与无 JIT 解释器自动回退、VPK/ZIP/PKG/文件夹与前/后触控。",
+                        .psv: "Vita3K / Veeb 原生 Vulkan(MoltenVK) 核心，直接使用 Unicorn 解释器启动、VPK/ZIP/PKG/文件夹与前/后触控。",
                         .ps1: "软件渲染与解释执行；在设置中导入 PS1 BIOS 后会在生成 iOS App 时自动随包置入。",
                         .wii: "Vulkan 硬件渲染与缓存解释器，性能取决于设备和游戏。",
                         .ps3: "RPCS3 原生 Vulkan(MoltenVK) 核心，支持 JIT 加速与无 JIT 解释器自动回退，支持 ISO/PKG/ZIP 与游戏目录，首次运行需准备 PS3UPDAT.PUP 固件。",

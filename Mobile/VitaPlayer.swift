@@ -13,7 +13,6 @@ import GameCenterSaveSupport
 
 private final class Vita3KBridge: @unchecked Sendable {
     typealias IntVoid = @convention(c) () -> Int32
-    typealias CStrVoid = @convention(c) () -> UnsafePointer<CChar>?
     typealias UInt64Void = @convention(c) () -> UInt64
     typealias VoidVoid = @convention(c) () -> Void
     typealias VoidInt = @convention(c) (Int32) -> Void
@@ -33,12 +32,8 @@ private final class Vita3KBridge: @unchecked Sendable {
     private static var instance: Vita3KBridge?
     private static var sessionInitialized = false
 
-    let csDebugged: IntVoid
     typealias SetInterpreter = @convention(c) (Bool) -> Void
-    let setInterpreter: SetInterpreter?
-    let jitPrepare: IntVoid
-    let jitValidateAlive: IntVoid
-    let jitReport: CStrVoid?
+    let setInterpreter: SetInterpreter
     let setLayer: VoidPtr
     let setSize: VoidIntInt
     let sessionInit: SessionInit
@@ -90,6 +85,11 @@ private final class Vita3KBridge: @unchecked Sendable {
     }
 
     private init() throws {
+        // Enable Apple GPU fast-math and parallel Metal pipeline compilation without
+        // overriding MoltenVK's native queue/command-buffer synchronization semantics.
+        setenv("MVK_CONFIG_FAST_MATH_ENABLED", "1", 0)
+        setenv("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1", 0)
+
         // Vita3K imports Vulkan entry points through the process-wide symbol table.
         let driver = Bundle.main.bundleURL.appendingPathComponent("Frameworks/MoltenVK.framework/MoltenVK")
         guard dlopen(driver.path, RTLD_NOW | RTLD_GLOBAL) != nil else {
@@ -111,11 +111,7 @@ private final class Vita3KBridge: @unchecked Sendable {
             return unsafeBitCast(ptr, to: type)
         }
         do {
-            csDebugged = try sym("vita3k_ios_cs_debugged", as: IntVoid.self)
-            setInterpreter = optSym("vita3k_ios_set_interpreter", as: SetInterpreter.self)
-            jitPrepare = try sym("vita3k_ios_jit_prepare", as: IntVoid.self)
-            jitValidateAlive = try sym("vita3k_ios_jit_validate_alive", as: IntVoid.self)
-            jitReport = optSym("vita3k_ios_jit_report", as: CStrVoid.self)
+            setInterpreter = try sym("vita3k_ios_set_interpreter", as: SetInterpreter.self)
             setLayer = try sym("vita3k_ios_frame_host_set_layer", as: VoidPtr.self)
             setSize = try sym("vita3k_ios_frame_host_set_size", as: VoidIntInt.self)
             sessionInit = try sym("vita3k_ios_session_init", as: SessionInit.self)
@@ -150,6 +146,7 @@ private final class Vita3KBridge: @unchecked Sendable {
 
     @MainActor
     func ensureSessionInitialized(basePath: String) throws {
+        setInterpreter(true)
         guard !Self.sessionInitialized else { return }
         let rc = basePath.withCString { base in
             Self.staticAssetsPath.withCString { assets in
@@ -186,11 +183,6 @@ private final class Vita3KBridge: @unchecked Sendable {
 
     func report() -> String {
         readBuffer(8192, sessionReport)
-    }
-
-    func jitReportText() -> String {
-        guard let fn = jitReport, let ptr = fn() else { return "" }
-        return String(cString: ptr).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func gamepadCount() -> Int {
@@ -259,6 +251,13 @@ final class VitaMetalSurfaceView: UIView {
 
     var onLayoutDrawable: ((Int32, Int32) -> Void)?
     var onTouchEvent: ((Int32, Int32, Int32, Int32) -> Void)?
+    var resolutionScale: Double = 1.0 {
+        didSet {
+            if abs(resolutionScale - oldValue) > 0.01 {
+                applyDrawableSize()
+            }
+        }
+    }
 
     private var drawableWidth: Int32 = 0
     private var drawableHeight: Int32 = 0
@@ -268,7 +267,9 @@ final class VitaMetalSurfaceView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
+        isOpaque = true
         isMultipleTouchEnabled = true
+        // MoltenVK swapchain drawables require framebufferOnly = false for Vulkan blit/clear/transfer ops.
         metalLayer.isOpaque = true
         metalLayer.framebufferOnly = false
         metalLayer.maximumDrawableCount = 3
@@ -295,11 +296,19 @@ final class VitaMetalSurfaceView: UIView {
     }
 
     func applyDrawableSize() {
-        let scale = max(1.0, window?.screen.nativeScale ?? traitCollection.displayScale)
-        if contentScaleFactor != scale { contentScaleFactor = scale }
+        let nativeScale = max(1.0, window?.screen.nativeScale ?? traitCollection.displayScale)
         guard bounds.width > 1, bounds.height > 1 else { return }
-        let w = max(1, Int32((bounds.width * scale).rounded()))
-        let h = max(1, Int32((bounds.height * scale).rounded()))
+        // Match Vulkan swapchain pixel density to the effective Vita internal resolution
+        // (960x544 base, floored to >=720p at >=1x for sharp UI) instead of forcing a 3x Retina
+        // 2796x1290 swapchain that wastes mobile fillrate and triggers thermal throttling.
+        let clampedRes = max(0.5, min(2.0, resolutionScale))
+        let targetShortEdge: CGFloat = clampedRes < 1.0 ? 544.0 : max(720.0, 544.0 * CGFloat(clampedRes))
+        let shortEdgePoints = max(1.0, min(bounds.width, bounds.height))
+        let scale = min(nativeScale, max(1.0, targetShortEdge / shortEdgePoints))
+        if abs(contentScaleFactor - scale) > 0.01 { contentScaleFactor = scale }
+        if abs(metalLayer.contentsScale - scale) > 0.01 { metalLayer.contentsScale = scale }
+        let w = max(2, Int32((bounds.width * scale).rounded()) & ~1)
+        let h = max(2, Int32((bounds.height * scale).rounded()) & ~1)
         if w != drawableWidth || h != drawableHeight {
             metalLayer.drawableSize = CGSize(width: Int(w), height: Int(h))
             drawableWidth = w
@@ -319,8 +328,13 @@ final class VitaMetalSurfaceView: UIView {
 
     private func touchPixels(_ touch: UITouch) -> (Int32, Int32) {
         let p = touch.location(in: self)
-        let scale = max(1.0, contentScaleFactor)
-        return (Int32((p.x * scale).rounded()), Int32((p.y * scale).rounded()))
+        guard bounds.width > 1, bounds.height > 1, drawableWidth > 0, drawableHeight > 0 else {
+            let scale = max(1.0, contentScaleFactor)
+            return (Int32((p.x * scale).rounded()), Int32((p.y * scale).rounded()))
+        }
+        let sx = CGFloat(drawableWidth) / bounds.width
+        let sy = CGFloat(drawableHeight) / bounds.height
+        return (Int32((p.x * sx).rounded()), Int32((p.y * sy).rounded()))
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -366,15 +380,12 @@ private struct VitaSurfaceView: UIViewRepresentable {
 @MainActor
 private final class VitaSession: NSObject, ObservableObject {
     @Published var error: String?
-    @Published var jitRequiredError = false
     @Published var statusText = "正在初始化 PS Vita 引擎…"
     @Published var starting = true
     @Published var stopping = false
     @Published var rearTouch = false
-    @Published var usingInterpreter = false
-    @Published var jitReady = false
     @Published var stallHint: String?
-    @Published var currentFPS = 0
+    @Published var pausedFPS = 0
     @Published var activeTitleID: String?
     @Published var firmwareInstalled = false
 
@@ -383,6 +394,8 @@ private final class VitaSession: NSObject, ObservableObject {
     private var baseURL: URL?
     private var closing = false
     private var launched = false
+    private var isPaused = false
+    private var latestFPS = 0
     private var pollTimer: Timer?
     private var pollTicks = 0
     private var lastFrameCount: UInt64 = 0
@@ -447,35 +460,52 @@ private final class VitaSession: NSObject, ObservableObject {
         return base
     }
 
-    func applyZetaPreset(titleID: String, performanceMode: Int, resolutionScale: Double) {
+    func applyZetaPreset(
+        titleID: String,
+        performanceMode: Int,
+        resolutionScale: Double,
+        disableSurfaceSync: Bool
+    ) {
         guard let bridge, !titleID.isEmpty else { return }
-        // Match Veeb's safe iOS defaults: keep disable_surface_sync OFF and fps_hack OFF
-        // (forcing fps_hack=1 or disable_surface_sync=1 breaks SceDisplay vblank/GXM sync
-        // and causes opening sequences to freeze while audio continues playing).
         let res = resolutionScale > 0 ? resolutionScale : (performanceMode == 2 ? 1.5 : 1.0)
+        surfaceView.resolutionScale = res
+        // Keep fps_hack OFF (prevents SceDisplay vblank deadlocks) and default surface_sync ON
+        // unless the user explicitly enables the fast surface-sync bypass toggle.
+        // Set log_level=4 (err) and show_compile_shaders=0 to eliminate synchronous flash log I/O
+        // and extra ImGui shader-compile overlay passes during gameplay.
         let settings: [(String, String)] = [
             ("cpu_opt", "1"),
             ("high_accuracy", performanceMode == 2 ? "1" : "0"),
-            ("disable_surface_sync", "0"),
+            ("disable_surface_sync", disableSurfaceSync ? "1" : "0"),
             ("async_pipeline_compilation", "1"),
             ("shader_cache", "1"),
             ("texture_cache", "1"),
             ("fps_hack", "0"),
             ("resolution_multiplier", String(format: "%.2g", res)),
             ("anisotropic_filtering", performanceMode == 0 ? "1" : (performanceMode == 1 ? "2" : "4")),
-            ("log_level", "3")
+            ("log_level", "4"),
+            ("log_compat_warn", "0")
         ]
         for (key, value) in settings {
             bridge.setConfig(titleID: titleID, key: key, value: value)
         }
+        bridge.setConfig(titleID: "", key: "show_compile_shaders", value: "0")
     }
 
-    func start(rom: PhoneLibrary.ROM, library: PhoneLibrary, performanceMode: Int, resolutionScale: Double, virtualPadVisible: Bool) {
+    func start(
+        rom: PhoneLibrary.ROM,
+        library: PhoneLibrary,
+        performanceMode: Int,
+        resolutionScale: Double,
+        disableSurfaceSync: Bool,
+        virtualPadVisible: Bool
+    ) {
         guard !launched, !closing else { return }
         error = nil
-        jitRequiredError = false
         starting = true
+        isPaused = false
         statusText = "正在准备 PS Vita 运行环境…"
+        surfaceView.resolutionScale = resolutionScale > 0 ? resolutionScale : 1.0
 
         // Vita3K reserves a 4 GiB contiguous guest address window — release S2Arm's window first.
         if gc_s2arm_release_va_window() != 0 {
@@ -506,12 +536,13 @@ private final class VitaSession: NSObject, ObservableObject {
 
             Task { [weak self] in
                 guard let self else { return }
-                await self.prepareJITInstallAndLaunch(
+                await self.installAndLaunch(
                     bridge: bridge,
                     rom: rom,
                     library: library,
                     performanceMode: performanceMode,
-                    resolutionScale: resolutionScale
+                    resolutionScale: resolutionScale,
+                    disableSurfaceSync: disableSurfaceSync
                 )
             }
         } catch {
@@ -520,12 +551,13 @@ private final class VitaSession: NSObject, ObservableObject {
         }
     }
 
-    private func prepareJITInstallAndLaunch(
+    private func installAndLaunch(
         bridge: Vita3KBridge,
         rom: PhoneLibrary.ROM,
         library: PhoneLibrary,
         performanceMode: Int,
-        resolutionScale: Double
+        resolutionScale: Double,
+        disableSurfaceSync: Bool
     ) async {
         // 0. Auto-install any bundled or user-dropped PSVUPDAT.PUP / PSP2UPDAT.PUP
         // in CoreAssets/psv or Documents/BIOS/psv if partitions are not yet populated.
@@ -562,7 +594,7 @@ private final class VitaSession: NSObject, ObservableObject {
         }
 
         // 1. Ensure ROM is installed in Vita3K's ux0/app/<TITLE_ID> first so game &
-        // firmware readiness are verified even before JIT is attached.
+        // firmware readiness are verified before booting the title.
         statusText = "正在检查并安装 PS Vita 游戏数据…"
         let romURL = rom.url
         let romKey = rom.url.lastPathComponent
@@ -596,64 +628,12 @@ private final class VitaSession: NSObject, ObservableObject {
         }
 
         activeTitleID = titleID
-        applyZetaPreset(titleID: titleID, performanceMode: performanceMode, resolutionScale: resolutionScale)
-
-        // 2. Check / prepare JIT arena matching Veeb CoreController.checkJIT():
-        // Vita3KCore only compiles the Dynarmic JIT backend (no interpreter on iOS).
-        // On iOS 26+ with TXM, StikDebug needs ~2s after CS_DEBUGGED=1 so universal.js
-        // finishes installing its brk #0xf00d handler before jit_prepare() runs.
-        statusText = "正在检测 JIT 加速环境（\(titleID)）…"
-        let jitResult: (ready: Bool, csDebugged: Bool, report: String) = await Task.detached(priority: .userInitiated) {
-            #if targetEnvironment(simulator)
-            let ok = bridge.jitPrepare() == 0
-            return (ok, true, bridge.jitReportText())
-            #else
-            if bridge.jitValidateAlive() == 0 {
-                return (true, true, "")
-            }
-            if bridge.setInterpreter != nil, bridge.csDebugged() != 1 { return (false, false, "") }
-            for _ in 0..<6 {
-                if bridge.csDebugged() == 1 { break }
-                try? await Task.sleep(for: .milliseconds(500))
-            }
-            guard bridge.csDebugged() == 1 else {
-                return (false, false, bridge.jitReportText())
-            }
-            // Match Veeb: give StikDebug universal.js 2s to attach its BRK handler.
-            try? await Task.sleep(for: .seconds(2))
-            if bridge.jitPrepare() == 0 {
-                return (true, true, "")
-            }
-            try? await Task.sleep(for: .seconds(1))
-            let ok = bridge.jitPrepare() == 0
-            return (ok, true, bridge.jitReportText())
-            #endif
-        }.value
-
-        guard !closing else { return }
-        jitReady = jitResult.ready
-        usingInterpreter = !jitReady && bridge.setInterpreter != nil
-        if !jitReady && !usingInterpreter {
-            starting = false
-            jitRequiredError = true
-            let fwState = firmwareInstalled ? "已安装" : "未检测到（建议导入 PSVUPDAT.PUP）"
-            let diagSummary = jitResult.report.split(separator: "\n").prefix(4).joined(separator: "\n")
-            if !jitResult.csDebugged {
-                error = """
-                游戏 \(titleID) 已就绪（固件：\(fwState)），但当前未启用 JIT（CS_DEBUGGED=0）。
-
-                PS Vita 核心（Vita3K Dynarmic）在 iOS 上无解释器回退，必须通过 StikDebug（启用 Universal 脚本）为 Game Center 附加 JIT 后，点击下方「重试检测 JIT」启动。
-                """
-            } else {
-                let extra = diagSummary.isEmpty ? "" : "\n\n诊断信息：\n\(diagSummary)"
-                error = """
-                已检测到调试附加（CS_DEBUGGED=1），但 iOS TXM JIT 内存区初始化失败。
-
-                请在 StikDebug 中启用 Universal 脚本（brk #0xf00d）后重新打开 Game Center，再点击「重试检测 JIT」。\(extra)
-                """
-            }
-            return
-        }
+        applyZetaPreset(
+            titleID: titleID,
+            performanceMode: performanceMode,
+            resolutionScale: resolutionScale,
+            disableSurfaceSync: disableSurfaceSync
+        )
 
         // 3. Wait for any previous session teardown before registering the new layer.
         if bridge.sessionIsActive() == 1 {
@@ -684,7 +664,7 @@ private final class VitaSession: NSObject, ObservableObject {
         let height = max(Int32(544), h)
 
         bridge.sessionSetBackground(0)
-        bridge.setInterpreter?(usingInterpreter)
+        bridge.setInterpreter(true)
         bridge.setLayer(surfaceView.layerPointer)
         bridge.setSize(width, height)
         lastFrameCount = bridge.sessionFrameCount()
@@ -834,7 +814,8 @@ private final class VitaSession: NSObject, ObservableObject {
         pollTicks = 0
         lastFrameCount = bridge?.sessionFrameCount() ?? 0
         lastFrameSample = CFAbsoluteTimeGetCurrent()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+        // Poll once per second without invalidating SwiftUI @Published properties during active play.
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.pollSessionStatus()
             }
@@ -865,13 +846,16 @@ private final class VitaSession: NSObject, ObservableObject {
                 if stallHint != nil { stallHint = nil }
             }
             let dt = now - lastFrameSample
-            if dt >= 0.8 {
+            if dt >= 0.9 {
                 let delta = count >= lastFrameCount ? (count - lastFrameCount) : 0
-                currentFPS = Int((Double(delta) / dt).rounded())
+                latestFPS = Int((Double(delta) / dt).rounded())
+                if isPaused && pausedFPS != latestFPS {
+                    pausedFPS = latestFPS
+                }
                 lastFrameCount = count
                 lastFrameSample = now
             }
-            if now - lastFrameProgress > 15, pollTicks % 12 == 0 {
+            if !isPaused, now - lastFrameProgress > 15, pollTicks % 5 == 0 {
                 let lines = recentVitaLogTail().split(separator: "\n").suffix(12)
                 let paths = lines.compactMap { line -> String? in
                     guard line.contains("Missing file at"), let start = line.range(of: "target path: app0:"),
@@ -881,14 +865,6 @@ private final class VitaSession: NSObject, ObservableObject {
                 if let path = paths.last, paths.filter({ $0 == path }).count >= 3 {
                     stallHint = "游戏正在等待资源 " + path
                 }
-            }
-            // Match Veeb: probe JIT grant every ~12s (30 ticks * 0.4s) so an
-            // expired StikDebug grant surfaces cleanly instead of crashing.
-            if jitReady, pollTicks % 30 == 0, bridge.jitValidateAlive() != 0 {
-                jitReady = false
-                jitRequiredError = true
-                setBackground(true)
-                error = "PS Vita JIT 授权已失效，请重新通过 StikDebug（Universal 脚本）打开 Game Center。"
             }
         } else if phase == 4 || bridge.sessionLaunchFailed() == 1 {
             pollTimer?.invalidate()
@@ -978,6 +954,10 @@ private final class VitaSession: NSObject, ObservableObject {
     }
 
     func setPaused(_ paused: Bool) {
+        isPaused = paused
+        if paused {
+            pausedFPS = latestFPS
+        }
         guard let bridge, launched, !closing else { return }
         if paused { bridge.inputClear() }
         _ = bridge.sessionSetPause(1, paused ? 1 : 0)
@@ -1033,14 +1013,14 @@ struct VitaPlayer: View {
     @AppStorage(TouchPadHaptics.defaultsKey) private var hapticsEnabled = true
     @AppStorage("phone.player.psv.performanceMode") private var performanceMode = 0
     @AppStorage("phone.player.psv.resolution") private var resolutionScale = 1.0
+    @AppStorage("phone.player.psv.disableSurfaceSync") private var disableSurfaceSync = false
 
     let rom: PhoneLibrary.ROM
     let library: PhoneLibrary
 
     private var pauseSubtitle: String {
-        let fps = session.currentFPS > 0 ? " · \(session.currentFPS) FPS" : ""
-        let jit = session.usingInterpreter ? "解释器" : (session.jitReady ? "JIT" : "待检测")
-        return session.stallHint ?? "PS Vita · Vita3K (Vulkan · \(jit)\(fps))"
+        let fps = session.pausedFPS > 0 ? " · \(session.pausedFPS) FPS" : ""
+        return session.stallHint ?? "PS Vita · Vita3K (Vulkan · Unicorn 解释器\(fps))"
     }
 
     var body: some View {
@@ -1054,24 +1034,11 @@ struct VitaPlayer: View {
                 if let error = session.error {
                     VStack(spacing: 16) {
                         ContentUnavailableView {
-                            Label(session.jitRequiredError ? "需要启用 JIT" : "无法启动 PS Vita",
-                                  systemImage: session.jitRequiredError ? "bolt.badge.clock" : "exclamationmark.circle")
+                            Label("无法启动 PS Vita", systemImage: "exclamationmark.circle")
                         } description: {
                             Text(error)
                         } actions: {
                             HStack(spacing: 10) {
-                                if session.jitRequiredError {
-                                    Button("重试检测 JIT") {
-                                        session.start(
-                                            rom: rom,
-                                            library: library,
-                                            performanceMode: performanceMode,
-                                            resolutionScale: resolutionScale,
-                                            virtualPadVisible: showVirtualPad
-                                        )
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                }
                                 Button("导入固件 (.PUP)") { importingFirmware = true }
                                     .buttonStyle(.bordered)
                             }
@@ -1296,6 +1263,10 @@ struct VitaPlayer: View {
                         .font(.system(size: 13, weight: .medium))
                         .tint(.white)
 
+                        Toggle("禁用表面同步（大幅提速 · 部分游戏适用，下次启动生效）", isOn: $disableSurfaceSync)
+                            .font(.system(size: 13, weight: .medium))
+                            .tint(.white)
+
                         VStack(alignment: .leading, spacing: 6) {
                             Text("性能预设（Zeta 流畅调优 · 下次启动生效）")
                                 .font(.system(size: 12))
@@ -1364,6 +1335,7 @@ struct VitaPlayer: View {
                 library: library,
                 performanceMode: performanceMode,
                 resolutionScale: resolutionScale,
+                disableSurfaceSync: disableSurfaceSync,
                 virtualPadVisible: showVirtualPad
             )
         }
@@ -1372,12 +1344,32 @@ struct VitaPlayer: View {
         }
         .onChange(of: performanceMode) { _, mode in
             if let id = session.activeTitleID {
-                session.applyZetaPreset(titleID: id, performanceMode: mode, resolutionScale: resolutionScale)
+                session.applyZetaPreset(
+                    titleID: id,
+                    performanceMode: mode,
+                    resolutionScale: resolutionScale,
+                    disableSurfaceSync: disableSurfaceSync
+                )
             }
         }
         .onChange(of: resolutionScale) { _, scale in
             if let id = session.activeTitleID {
-                session.applyZetaPreset(titleID: id, performanceMode: performanceMode, resolutionScale: scale)
+                session.applyZetaPreset(
+                    titleID: id,
+                    performanceMode: performanceMode,
+                    resolutionScale: scale,
+                    disableSurfaceSync: disableSurfaceSync
+                )
+            }
+        }
+        .onChange(of: disableSurfaceSync) { _, off in
+            if let id = session.activeTitleID {
+                session.applyZetaPreset(
+                    titleID: id,
+                    performanceMode: performanceMode,
+                    resolutionScale: resolutionScale,
+                    disableSurfaceSync: off
+                )
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { _ in syncControllerState() }

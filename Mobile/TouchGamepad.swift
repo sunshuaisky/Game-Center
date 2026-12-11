@@ -523,7 +523,10 @@ final class RetroScreenUIView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let scale = window?.screen.scale ?? traitCollection.displayScale
+        // Cap Libretro presenter drawable scale at 2x (still ~1700x780 on iPhone landscape)
+        // to cut 3x Retina compositor memory bandwidth by ~55% when blitting sub-720p frames.
+        let rawScale = window?.screen.scale ?? traitCollection.displayScale
+        let scale = min(max(1.0, rawScale), 2.0)
         if let mLayer = metalLayer {
             let w = max(1, (bounds.width * scale).rounded())
             let h = max(1, (bounds.height * scale).rounded())
